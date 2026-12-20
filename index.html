@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Maqueen Studio 3D — Simulateur BBC micro:bit, DFRobot Maqueen Lite V4.2 & Gamepad</title>
+  <meta name="description" content="Simulateur Web 3D physiquement fidèle pour BBC micro:bit V2, robot DFRobot Maqueen Lite V4.2 et télécommande Gamepad DFR0536 avec IDE Microsoft MakeCode intégré." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310b981'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='14' fill='%23052e1e'%3EMQ%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="css/studio.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Studio Header Toolbar -->
+    <header class="topbar">
+      <div class="topbar-group">
+        <div class="brand">
+          <div class="brand-mark">MQ</div>
+          <div>
+            <h1>Maqueen Studio 3D</h1>
+            <span class="brand-sub">micro:bit V2 · Maqueen V4.2 · Gamepad DFR0536</span>
+          </div>
+        </div>
+
+        <select id="preset-select" class="preset-select" title="Charger un programme d'exemple prêt à tester">
+          <option value="line_follower">1. Suivi de ligne intelligent (Maqueen)</option>
+          <option value="radio_rc">2. Duo Radio Télécommande + Maqueen</option>
+          <option value="obstacle_avoid">3. Évitement d'obstacles HC-SR04</option>
+        </select>
+        <button id="btn-load-preset" class="btn-sm" title="Appliquer le preset sélectionné">Charger</button>
+      </div>
+
+      <!-- Simulation Transport Controls -->
+      <div class="topbar-group">
+        <div class="sim-pill" id="sim-status-pill">
+          <span class="sim-dot"></span>
+          <span id="sim-status-text">Prêt</span>
+        </div>
+        <button id="btn-run" class="btn-primary" title="Exécuter tous les micro:bits (F5)">▶ Exécuter</button>
+        <button id="btn-pause" title="Mettre en pause / Reprendre">⏸ Pause</button>
+        <button id="btn-step" title="Avancer d'un pas de simulation">⏭ Step</button>
+        <button id="btn-stop" class="btn-danger" title="Arrêter les programmes">■ Stop</button>
+        <button id="btn-reset-pos" title="Replacer le robot au départ de la piste">↺ Reset Pos</button>
+      </div>
+
+      <!-- I/O & Panel Toggles -->
+      <div class="topbar-group">
+        <button id="btn-import-file" class="btn-sm" title="Importer un fichier .hex MakeCode, .ts, .js ou .py">⬆ Importer .hex</button>
+        <input id="file-import-input" type="file" accept=".hex,.ts,.js,.py" style="display:none" />
+        <button id="btn-export-hex" class="btn-sm" title="Compiler / Exporter le projet actif en .hex">⬇ Exporter .hex</button>
+        <button id="btn-toggle-editor" class="btn-sm" title="Ouvrir l'éditeur de piste & obstacles 3D">✎ Éditeur Piste</button>
+        <button id="btn-toggle-gamepad" class="btn-sm btn-active" title="Afficher/Masquer la télécommande">🎮 Manette</button>
+        <button id="btn-mute" class="btn-sm" title="Activer/Couper le buzzer audio">🔊</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Resizable Workspace -->
+    <main class="workspace" id="workspace">
+      <!-- LEFT PANE: Multi-micro:bit IDE (MakeCode + Direct Code) -->
+      <section class="pane pane-ide" id="pane-ide">
+        <div class="board-tabs" id="board-tabs">
+          <!-- Populated dynamically by app.js -->
+        </div>
+
+        <div class="ide-subbar">
+          <div class="segmented" id="ide-view-switch">
+            <button type="button" data-view="makecode" class="is-active" title="Éditeur officiel Microsoft MakeCode (Blocs / JS / Python)">MakeCode Officiel</button>
+            <button type="button" data-view="code" title="Éditeur de code direct synchronisé avec le moteur 3D">Code Direct (TS / Py)</button>
+          </div>
+
+          <div class="topbar-group">
+            <div class="segmented" id="mc-lang-switch" title="Basculer entre Blocs, JavaScript et Python dans MakeCode">
+              <button type="button" data-lang="blocks">Blocs</button>
+              <button type="button" data-lang="ts" class="is-active">TS/JS</button>
+              <button type="button" data-lang="py">Python</button>
+            </div>
+            <button id="btn-mc-ext" class="btn-sm" title="Ouvrir les extensions MakeCode (pxt-maqueen, etc.)">+ Ext</button>
+            <button id="btn-sync-mc" class="btn-sm" title="Synchroniser le code MakeCode vers le simulateur 3D">↻ Sync</button>
+          </div>
+        </div>
+
+        <div class="ide-body">
+          <!-- Official Microsoft MakeCode iframes container -->
+          <div class="makecode-host" id="makecode-host">
+            <div class="makecode-status-banner" id="mc-status-banner">
+              <span class="sim-dot" style="background:#06b6d4"></span>
+              <span id="mc-status-text">Chargement de Microsoft MakeCode…</span>
+            </div>
+          </div>
+
+          <!-- Instant Direct Code Editor (TS / Python) -->
+          <div class="code-editor-wrap" id="code-editor-wrap">
+            <div class="code-editor-toolbar">
+              <span id="code-editor-label">main.ts — Maqueen #1</span>
+              <div class="topbar-group">
+                <button id="btn-push-to-mc" class="btn-sm" title="Envoyer ce code vers l'IDE MakeCode">→ Vers MakeCode</button>
+                <button id="btn-apply-run" class="btn-primary btn-sm" title="Appliquer et relancer la simulation">▶ Appliquer &amp; Exécuter</button>
+              </div>
+            </div>
+            <textarea id="code-textarea" class="code-textarea" spellcheck="false" aria-label="Éditeur de code micro:bit"></textarea>
+            <div class="code-error-bar" id="code-error-bar"></div>
+          </div>
+        </div>
+      </section>
+
+      <div class="splitter-v" id="splitter-left" title="Redimensionner l'IDE"></div>
+
+      <!-- CENTER PANE: 3D Three.js Scene + Track Editor + Telemetry Drawer -->
+      <section class="pane pane-stage" id="pane-stage">
+        <div class="viewport-wrap">
+          <div id="scene-container"></div>
+
+          <!-- Floating Top Camera & Visual Controls -->
+          <div class="vp-overlay-top">
+            <div class="vp-pill-bar" id="cam-mode-bar">
+              <button type="button" data-cam="orbit" class="is-active">Orbite</button>
+              <button type="button" data-cam="chase">Suivi</button>
+              <button type="button" data-cam="top">Dessus</button>
+              <button type="button" data-cam="fpv">FPV</button>
+            </div>
+
+            <div class="vp-pill-bar">
+              <select id="quick-track-select" class="btn-sm" title="Choisir un circuit pré-construit en 1 clic">
+                <option value="official">Piste : Officielle Maqueen</option>
+                <option value="figure8">Piste : Circuit en 8</option>
+                <option value="slalom">Piste : Slalom serré</option>
+                <option value="corners90">Piste : Virages 90°</option>
+                <option value="gaps">Piste : Coupures &amp; Intersections</option>
+                <option value="obstacles">Piste : Arène Obstacles 3D</option>
+              </select>
+              <button type="button" id="btn-toggle-us" class="is-active" title="Afficher/Masquer le cône ultrason HC-SR04">Cône US</button>
+              <button type="button" id="btn-toggle-trail" class="is-active" title="Afficher/Masquer le traceur de trajectoire">Trace</button>
+              <button type="button" id="btn-clear-trail" title="Effacer la trajectoire au sol">✕ Trace</button>
+            </div>
+          </div>
+
+          <!-- Floating Track & Obstacle Editor Bar -->
+          <div class="track-editor-bar" id="track-editor-bar">
+            <div class="te-section">
+              <button type="button" data-tool="brush" class="btn-sm btn-active">🖌 Pinceau</button>
+              <button type="button" data-tool="line" class="btn-sm">╱ Ligne</button>
+              <button type="button" data-tool="bezier" class="btn-sm" title="Cliquez 3 points : départ, contrôle, arrivée">∿ Bézier</button>
+              <button type="button" data-tool="eraser" class="btn-sm">⌫ Gomme</button>
+            </div>
+            <div class="te-section">
+              <label for="te-line-width" style="font-size:11px;color:var(--text-secondary)">Larg.</label>
+              <input id="te-line-width" type="range" min="10" max="35" value="18" style="width:72px" />
+              <span id="te-line-width-val" style="font-family:var(--font-mono);font-size:11px">18mm</span>
+            </div>
+            <div class="te-section">
+              <button type="button" data-tool="box" class="btn-sm">+ Cube</button>
+              <button type="button" data-tool="wall" class="btn-sm">+ Mur</button>
+              <button type="button" data-tool="cone" class="btn-sm">+ Plot</button>
+              <button type="button" data-tool="move_obs" class="btn-sm">✥ Déplacer</button>
+              <button type="button" data-tool="delete_obs" class="btn-sm btn-danger">🗑 Suppr.</button>
+            </div>
+            <div class="te-section">
+              <button type="button" id="te-clear-floor" class="btn-sm">Sol vierge</button>
+              <button type="button" id="te-import-img" class="btn-sm" title="Importer une image PNG/JPG comme piste">🖼 Image</button>
+              <input id="te-img-input" type="file" accept="image/png,image/jpeg,image/webp" style="display:none" />
+              <button type="button" id="te-export-json" class="btn-sm">⬇ JSON</button>
+              <button type="button" id="te-import-json" class="btn-sm">⬆ JSON</button>
+              <input id="te-json-input" type="file" accept=".json" style="display:none" />
+            </div>
+          </div>
+
+          <!-- Real-Time IR Nose Micro-Zoom PIP -->
+          <div class="ir-pip-card">
+            <div class="ir-pip-title">
+              <span>Capteurs IR</span>
+              <span>0=Noir · 1=Blanc</span>
+            </div>
+            <canvas id="ir-zoom-canvas" width="118" height="92"></canvas>
+            <div class="ir-pip-readout">
+              <span>G(P13): <strong id="pip-ir-l" class="ir-badge-1">1</strong></span>
+              <span>D(P14): <strong id="pip-ir-r" class="ir-badge-1">1</strong></span>
+            </div>
+          </div>
+
+          <div class="vp-hint" id="vp-hint">
+            Glisser le robot pour déplacer · Molette/Shift pour pivoter · Cliquer A / B / Logo sur le micro:bit 3D
+          </div>
+        </div>
+
+        <!-- Bottom Telemetry / Radio / Serial / Physics Drawer -->
+        <section class="drawer" id="studio-drawer">
+          <div class="drawer-header">
+            <div class="drawer-tabs" id="drawer-tabs">
+              <button type="button" class="drawer-tab is-active" data-tab="telemetry">Télémétrie</button>
+              <button type="button" class="drawer-tab" data-tab="radio">Moniteur Radio <span id="radio-count-badge">(0)</span></button>
+              <button type="button" class="drawer-tab" data-tab="serial">Console Série USB</button>
+              <button type="button" class="drawer-tab" data-tab="physics">Paramètres Physiques</button>
+            </div>
+            <div class="topbar-group">
+              <span id="fps-badge" style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">60 FPS · 240 Hz</span>
+              <button type="button" id="btn-drawer-toggle" class="btn-sm" title="Replier/Déplier le tiroir">▾</button>
+            </div>
+          </div>
+
+          <div class="drawer-body">
+            <!-- Telemetry Tab -->
+            <div class="drawer-panel is-active" id="panel-telemetry">
+              <div class="telem-grid">
+                <div class="telem-card">
+                  <div class="telem-label">Vitesse Linéaire</div>
+                  <div class="telem-val" id="tel-speed">0.0 cm/s</div>
+                  <div class="telem-sub" id="tel-slip">Dérive lat.: 0.0 cm/s</div>
+                </div>
+                <div class="telem-card">
+                  <div class="telem-label">Vitesse Angulaire</div>
+                  <div class="telem-val" id="tel-omega">0 deg/s</div>
+                  <div class="telem-sub" id="tel-heading">Cap: 90°</div>
+                </div>
+                <div class="telem-card">
+                  <div class="telem-label">Moteur Gauche (M1)</div>
+                  <div class="telem-val" id="tel-m1">0 PWM</div>
+                  <div class="pwm-bar-track"><div class="pwm-bar-fill" id="bar-m1"></div></div>
+                </div>
+                <div class="telem-card">
+                  <div class="telem-label">Moteur Droit (M2)</div>
+                  <div class="telem-val" id="tel-m2">0 PWM</div>
+                  <div class="pwm-bar-track"><div class="pwm-bar-fill" id="bar-m2"></div></div>
+                </div>
+                <div class="telem-card">
+                  <div class="telem-label">Capteurs IR (P13/P14)</div>
+                  <div class="telem-val" id="tel-ir">G:1 · D:1</div>
+                  <div class="telem-sub" id="tel-ir-lum">Lum: 100% / 100%</div>
+                </div>
+                <div class="telem-card">
+                  <div class="telem-label">Ultrason HC-SR04</div>
+                  <div class="telem-val" id="tel-us">500 cm</div>
+                  <div class="telem-sub" id="tel-pos">X:0.0 Z:44.0 cm</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Radio Monitor Tab -->
+            <div class="drawer-panel" id="panel-radio">
+              <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+                <span style="font-size:11.5px;color:var(--text-secondary)">Bus Radio Virtuel partagé entre tous les micro:bits actifs</span>
+                <button type="button" id="btn-clear-radio" class="btn-sm">Effacer</button>
+              </div>
+              <div class="log-list" id="radio-log-list">
+                <div class="log-row"><span class="log-time">--:--:--</span><span class="log-val" style="color:var(--text-muted)">Aucun paquet radio émis. Lancez le Preset 2 et manipulez la télécommande.</span></div>
+              </div>
+            </div>
+
+            <!-- USB Serial Console Tab -->
+            <div class="drawer-panel" id="panel-serial">
+              <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+                <span style="font-size:11.5px;color:var(--text-secondary)">Sortie série (serial.writeLine / writeValue) et diagnostics runtime</span>
+                <button type="button" id="btn-clear-serial" class="btn-sm">Effacer</button>
+              </div>
+              <div class="log-list" id="serial-log-list"></div>
+            </div>
+
+            <!-- Physics Parameters Calibration Tab -->
+            <div class="drawer-panel" id="panel-physics">
+              <div class="phys-grid">
+                <div class="phys-item">
+                  <div class="phys-item-head"><span>Tension Piles (3×AAA / LiPo)</span><span id="val-voltage">4.5 V</span></div>
+                  <input id="sl-voltage" type="range" min="3.5" max="5.0" step="0.1" value="4.5" />
+                </div>
+                <div class="phys-item">
+                  <div class="phys-item-head"><span>Masse Totale (Robot + Piles)</span><span id="val-mass">128 g</span></div>
+                  <input id="sl-mass" type="range" min="80" max="250" step="2" value="128" />
+                </div>
+                <div class="phys-item">
+                  <div class="phys-item-head"><span>Adhérence Pneus / Sol (μ)</span><span id="val-grip">0.85</span></div>
+                  <input id="sl-grip" type="range" min="0.25" max="1.20" step="0.05" value="0.85" />
+                </div>
+                <div class="phys-item">
+                  <div class="phys-item-head"><span>Asymétrie Moteurs M1/M2</span><span id="val-asym">+1.2%</span></div>
+                  <input id="sl-asym" type="range" min="-10" max="10" step="0.4" value="1.2" />
+                </div>
+                <div class="phys-item">
+                  <div class="phys-item-head"><span>Zone Morte PWM (Frott. sec)</span><span id="val-deadzone">24 PWM</span></div>
+                  <input id="sl-deadzone" type="range" min="0" max="55" step="1" value="24" />
+                </div>
+                <div class="phys-item">
+                  <div class="phys-item-head"><span>Inertie Moteur (τ)</span><span id="val-tau">65 ms</span></div>
+                  <input id="sl-tau" type="range" min="15" max="160" step="5" value="65" />
+                </div>
+              </div>
+              <div style="margin-top:8px;display:flex;justify-content:flex-end">
+                <button type="button" id="btn-reset-phys" class="btn-sm">↺ Calibrage d'usine Maqueen V4.2</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <div class="splitter-v" id="splitter-right" title="Redimensionner la manette"></div>
+
+      <!-- RIGHT PANE: Interactive Gamepad DFR0536 V4.0 -->
+      <aside class="pane pane-gamepad" id="pane-gamepad">
+        <div id="gamepad-mount"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Add Micro:bit Modal -->
+  <div class="modal-backdrop" id="add-board-modal">
+    <div class="modal-card">
+      <h2>+ Ajouter un BBC micro:bit</h2>
+      <div class="modal-field">
+        <label for="new-board-name">Nom de la carte</label>
+        <input id="new-board-name" type="text" value="Maqueen #3" />
+      </div>
+      <div class="modal-field">
+        <label for="new-board-role">Matériel assigné</label>
+        <select id="new-board-role">
+          <option value="robot">2e Robot DFRobot Maqueen Lite (dans la scène 3D)</option>
+          <option value="standalone">Station fixe / Relais Radio micro:bit</option>
+        </select>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="btn-cancel-add-board">Annuler</button>
+        <button type="button" id="btn-confirm-add-board" class="btn-primary">Ajouter</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div class="drop-overlay" id="drop-overlay">
+    <div class="drop-box">
+      <h2 style="margin:0 0 8px 0">Déposez votre fichier micro:bit</h2>
+      <p style="margin:0;color:var(--text-secondary)">Supporte Universal Hex (<strong>.hex</strong>), TypeScript (<strong>.ts</strong>), JavaScript (<strong>.js</strong>) et Python (<strong>.py</strong>)</p>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <!-- Local Vendor Libraries (zero external CDN flakiness) -->
+  <script src="vendor/three.min.js"></script>
+  <script src="vendor/OrbitControls.js"></script>
+  <script src="vendor/lzma_worker-min.js"></script>
+
+  <!-- Simulator Modules -->
+  <script src="js/audio.js"></script>
+  <script src="js/hex-codec.js"></script>
+  <script src="js/physics.js"></script>
+  <script src="js/track-editor.js"></script>
+  <script src="js/scene3d.js"></script>
+  <script src="js/runtime.js"></script>
+  <script src="js/makecode-bridge.js"></script>
+  <script src="js/gamepad-ui.js"></script>
+  <script src="js/presets.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

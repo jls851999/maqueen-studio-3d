@@ -1,0 +1,1065 @@
+/**
+ * Maqueen Studio 3D — Main Application Controller
+ * Integrates Multi-micro:bit MakeCode IDEs, Local Async Runtime, 240Hz Physics,
+ * Three.js 3D Scene, Track Editor, Interactive Gamepad, and Live Telemetry.
+ */
+(function (global) {
+  'use strict';
+
+  const ACCENT_PALETTE = [0x10b981, 0x06b6d4, 0xf59e0b, 0x3b82f6, 0xec4899];
+
+  class MaqueenStudioApp {
+    constructor() {
+      this.radioBus = new global.VirtualRadioBus();
+      this.trackSurface = new global.TrackSurface();
+      this.boards = []; // Array of { id, name, role, accentColor, physics, runtime, codeTs, codePy, lang, files }
+      this.activeBoardId = null;
+      this.ideView = 'makecode'; // 'makecode' | 'code'
+      this.simRunning = false;
+      this.simPaused = false;
+      this.radioPacketCount = 0;
+
+      // FPS tracker
+      this._fpsFrames = 0;
+      this._fpsLast = performance.now();
+      this._currentFps = 60;
+      this._lastFrameTime = performance.now();
+
+      this._initComponents();
+      this._bindUI();
+      this._initDefaultBoards();
+      this.loadPreset('line_follower', false);
+
+      // Start main 60fps loop
+      requestAnimationFrame((t) => this._loop(t));
+    }
+
+    _initComponents() {
+      // 1. Gamepad Console UI
+      this.gamepadUI = new global.GamepadConsoleUI(
+        document.getElementById('gamepad-mount'),
+        (ev) => this._onGamepadEvent(ev)
+      );
+
+      // 2. Three.js 3D Scene
+      this.scene3D = new global.SimulatorScene3D(
+        document.getElementById('scene-container'),
+        this.trackSurface,
+        {
+          onMicrobitButton: (robotId, button, pressed) => this._on3DButton(robotId, button, pressed),
+          onDragRobot: (robotId, wx, wz, shiftKey) => this._onDragRobot(robotId, wx, wz, shiftKey),
+          onRotateRobot: (robotId, deltaAngle) => this._onRotateRobot(robotId, deltaAngle)
+        }
+      );
+
+      // 3. MakeCode Bridge
+      this.mcBridge = new global.MakeCodeBridge({
+        onReady: (boardId) => {
+          const b = this.getBoard(boardId);
+          if (b) b.mcReady = true;
+          this._updateMcStatusBanner();
+          this.toast(`MakeCode prêt pour ${b ? b.name : boardId}`, 'info');
+        },
+        onProjectUpdated: (boardId, files) => {
+          const b = this.getBoard(boardId);
+          if (!b) return;
+          b.files = files;
+          let changed = false;
+          if (files['main.ts'] && files['main.ts'].trim() && files['main.ts'] !== b.codeTs) {
+            b.codeTs = files['main.ts'];
+            changed = true;
+          }
+          if (files['main.py'] && files['main.py'].trim() && files['main.py'] !== b.codePy) {
+            b.codePy = files['main.py'];
+            changed = true;
+          }
+          // Determine preferred edited language from pxt.json if available
+          if (files['pxt.json']) {
+            try {
+              const cfg = JSON.parse(files['pxt.json']);
+              const nextLang = (cfg.preferredEditor === 'pyprj' && b.codePy) ? 'py' : 'ts';
+              if (nextLang !== b.lang) {
+                b.lang = nextLang;
+                changed = true;
+              }
+            } catch (_) {}
+          }
+          if (changed && boardId === this.activeBoardId) {
+            this._refreshDirectEditor();
+          }
+          if (changed && this.simRunning && !this.simPaused) {
+            this._restartBoardRuntime(b);
+          }
+        },
+        onHexDownloaded: (boardId, hexContent, filename) => {
+          const safe = (filename || 'microbit-program').replace(/[^a-zA-Z0-9_-]/g, '_');
+          this._triggerDownload(hexContent, `${safe}.hex`, 'application/octet-stream');
+          this.toast(`Fichier Universal .hex compilé par MakeCode : ${safe}.hex`, 'info');
+        }
+      });
+
+      // 4. Radio Packet Monitor Callback
+      this.radioBus.onPacketCallback = (entry) => this._appendRadioPacket(entry);
+
+      // 5. Track surface change listener
+      this.trackSurface.onChangeCallback = () => {
+        if (this.scene3D) this.scene3D.syncObstacles();
+      };
+    }
+
+    _initDefaultBoards() {
+      // Micro:bit #1: DFRobot Maqueen Lite V4.2
+      this.addBoard({
+        id: 'mb_maqueen_1',
+        name: 'Maqueen #1',
+        role: 'robot',
+        codeTs: '',
+        codePy: ''
+      });
+
+      // Micro:bit #2: DFRobot Gamepad V4.0
+      this.addBoard({
+        id: 'mb_gamepad_2',
+        name: 'Gamepad #2',
+        role: 'gamepad',
+        codeTs: '',
+        codePy: ''
+      });
+
+      this.selectBoard('mb_maqueen_1');
+    }
+
+    getBoard(id) {
+      return this.boards.find(b => b.id === id) || null;
+    }
+
+    getPrimaryRobotBoard() {
+      return this.boards.find(b => b.role === 'robot') || null;
+    }
+
+    getGamepadBoard() {
+      return this.boards.find(b => b.role === 'gamepad') || null;
+    }
+
+    addBoard({ id, name, role, codeTs, codePy }) {
+      const idx = this.boards.length;
+      const boardId = id || ('mb_' + Date.now().toString(36) + '_' + idx);
+      const accentColor = ACCENT_PALETTE[idx % ACCENT_PALETTE.length];
+
+      let physics = null;
+      if (role === 'robot') {
+        physics = new global.MaqueenPhysics();
+        const sp = this.trackSurface.spawnPose;
+        const offset = idx > 0 ? idx * 0.14 : 0;
+        physics.reset(sp.x, sp.z - offset, sp.theta);
+      }
+
+      const runtime = new global.MicrobitRuntime(
+        {
+          id: boardId,
+          name,
+          role,
+          physics,
+          gamepadState: role === 'gamepad' ? this.gamepadUI.state : null
+        },
+        this.radioBus,
+        (srcId, srcName, msg) => this._appendSerialLog(srcName, msg)
+      );
+
+      const board = {
+        id: boardId,
+        name,
+        role,
+        accentColor,
+        physics,
+        runtime,
+        codeTs: codeTs || `// ${name}\nbasic.showIcon(IconNames.Heart)\n`,
+        codePy: codePy || `# ${name}\nbasic.show_icon(IconNames.Heart)\n`,
+        lang: 'ts',
+        mcReady: false,
+        files: null
+      };
+
+      this.boards.push(board);
+      this.mcBridge.mountBoard(
+        boardId,
+        document.getElementById('makecode-host'),
+        name,
+        role,
+        board.codeTs,
+        board.codePy
+      );
+
+      if (physics) {
+        this.scene3D.ensureRobot(boardId, accentColor);
+      }
+
+      this._renderBoardTabs();
+      return board;
+    }
+
+    removeBoard(boardId) {
+      if (this.boards.length <= 1) return;
+      const idx = this.boards.findIndex(b => b.id === boardId);
+      if (idx < 0) return;
+      const board = this.boards[idx];
+      board.runtime.stop();
+      this.radioBus.unregister(board.runtime);
+      this.mcBridge.unmountBoard(boardId);
+      if (board.physics) this.scene3D.removeRobot(boardId);
+      this.boards.splice(idx, 1);
+
+      if (this.activeBoardId === boardId) {
+        this.selectBoard(this.boards[0].id);
+      }
+      this._renderBoardTabs();
+    }
+
+    selectBoard(boardId) {
+      const b = this.getBoard(boardId);
+      if (!b) return;
+      this.activeBoardId = boardId;
+      this.mcBridge.showOnlyBoard(boardId);
+      this._renderBoardTabs();
+      this._refreshDirectEditor();
+      this._updateMcStatusBanner();
+    }
+
+    _renderBoardTabs() {
+      const container = document.getElementById('board-tabs');
+      container.innerHTML = '';
+
+      for (const b of this.boards) {
+        const tab = document.createElement('button');
+        tab.type = 'button';
+        tab.className = 'board-tab' + (b.id === this.activeBoardId ? ' is-active' : '');
+        const hexCol = '#' + b.accentColor.toString(16).padStart(6, '0');
+        const roleIcon = b.role === 'robot' ? '🤖' : b.role === 'gamepad' ? '🎮' : '📡';
+        tab.innerHTML = `<span class="board-dot" style="background:${hexCol}"></span><span>${roleIcon} ${b.name}</span>`;
+        tab.addEventListener('click', () => this.selectBoard(b.id));
+
+        if (b.id !== 'mb_maqueen_1' && b.id !== 'mb_gamepad_2') {
+          const closeBtn = document.createElement('span');
+          closeBtn.className = 'board-tab-close';
+          closeBtn.textContent = '×';
+          closeBtn.title = 'Supprimer ce micro:bit';
+          closeBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.removeBoard(b.id);
+          });
+          tab.appendChild(closeBtn);
+        }
+        container.appendChild(tab);
+      }
+
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'board-tab-add';
+      addBtn.id = 'btn-add-board';
+      addBtn.textContent = '+ Ajouter micro:bit';
+      addBtn.addEventListener('click', () => this._openAddBoardModal());
+      container.appendChild(addBtn);
+    }
+
+    _refreshDirectEditor() {
+      const b = this.getBoard(this.activeBoardId);
+      if (!b) return;
+      const ta = document.getElementById('code-textarea');
+      const lbl = document.getElementById('code-editor-label');
+      const errBar = document.getElementById('code-error-bar');
+      ta.value = b.lang === 'py' ? b.codePy : b.codeTs;
+      lbl.textContent = `${b.lang === 'py' ? 'main.py' : 'main.ts'} — ${b.name}`;
+      if (b.runtime.lastError) {
+        errBar.textContent = b.runtime.lastError;
+        errBar.classList.add('is-visible');
+      } else {
+        errBar.classList.remove('is-visible');
+      }
+      // Update lang switcher active state
+      document.querySelectorAll('#mc-lang-switch button').forEach(btn => {
+        btn.classList.toggle('is-active', btn.dataset.lang === b.lang);
+      });
+    }
+
+    _updateMcStatusBanner() {
+      const b = this.getBoard(this.activeBoardId);
+      const banner = document.getElementById('mc-status-banner');
+      const txt = document.getElementById('mc-status-text');
+      if (!b) return;
+      if (b.mcReady) {
+        txt.textContent = `MakeCode connecté (${b.name}) · Sync auto active`;
+        banner.querySelector('.sim-dot').style.background = '#10b981';
+      } else {
+        txt.textContent = `MakeCode en chargement (${b.name}) · Utilisez « Code Direct » ou patientez`;
+        banner.querySelector('.sim-dot').style.background = '#f59e0b';
+      }
+    }
+
+    loadPreset(presetId, autoRun = true) {
+      const preset = global.SIM_PRESETS[presetId];
+      if (!preset) return;
+      this.stopSimulation();
+
+      // Load recommended track
+      if (preset.recommendedTrack) {
+        this.trackSurface.loadPresetTrack(preset.recommendedTrack);
+        document.getElementById('quick-track-select').value = preset.recommendedTrack;
+      }
+
+      const mqBoard = this.getBoard('mb_maqueen_1');
+      const gpBoard = this.getBoard('mb_gamepad_2');
+
+      if (mqBoard && preset.boards.maqueen) {
+        mqBoard.name = preset.boards.maqueen.name;
+        mqBoard.runtime.name = mqBoard.name;
+        mqBoard.codeTs = preset.boards.maqueen.ts;
+        mqBoard.codePy = preset.boards.maqueen.py;
+        mqBoard.lang = 'ts';
+        this.mcBridge.importCode(mqBoard.id, mqBoard.name, mqBoard.role, mqBoard.codeTs, mqBoard.codePy);
+      }
+
+      if (gpBoard && preset.boards.gamepad) {
+        gpBoard.name = preset.boards.gamepad.name;
+        gpBoard.runtime.name = gpBoard.name;
+        gpBoard.codeTs = preset.boards.gamepad.ts;
+        gpBoard.codePy = preset.boards.gamepad.py;
+        gpBoard.lang = 'ts';
+        this.mcBridge.importCode(gpBoard.id, gpBoard.name, gpBoard.role, gpBoard.codeTs, gpBoard.codePy);
+      }
+
+      this.resetRobotsPosition();
+      this._renderBoardTabs();
+      this._refreshDirectEditor();
+      this._updateMcStatusBanner();
+      document.getElementById('preset-select').value = presetId;
+
+      if (presetId === 'radio_rc') {
+        document.getElementById('pane-gamepad').classList.remove('is-hidden');
+        document.getElementById('btn-toggle-gamepad').classList.add('btn-active');
+      }
+
+      this.toast(`Preset chargé : ${preset.title}`, 'info');
+      if (autoRun) this.startSimulation();
+    }
+
+    _restartBoardRuntime(board) {
+      const src = board.lang === 'py' ? board.codePy : board.codeTs;
+      const res = board.runtime.start(src, board.lang);
+      if (!res.ok) {
+        this.toast(`Erreur sur ${board.name} : ${res.error}`, 'error');
+      }
+      if (board.id === this.activeBoardId) this._refreshDirectEditor();
+      return res;
+    }
+
+    startSimulation() {
+      // Save any edits in direct editor before starting
+      this._commitDirectEditorText();
+      this.simRunning = true;
+      this.simPaused = false;
+      this.scene3D.clearTrail();
+
+      for (const b of this.boards) {
+        if (b.physics) {
+          b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
+        }
+        this._restartBoardRuntime(b);
+      }
+      this._updateSimStatusUI();
+    }
+
+    pauseSimulation() {
+      if (!this.simRunning) return;
+      this.simPaused = !this.simPaused;
+      for (const b of this.boards) b.runtime.setPaused(this.simPaused);
+      this._updateSimStatusUI();
+    }
+
+    stepSimulation() {
+      if (!this.simRunning) {
+        this.startSimulation();
+        this.pauseSimulation();
+      } else if (!this.simPaused) {
+        this.pauseSimulation();
+      }
+      for (const b of this.boards) {
+        b.runtime.stepOnce();
+        if (b.physics) {
+          b.physics.step(1 / 60, this.trackSurface, this.trackSurface.obstacles);
+        }
+      }
+    }
+
+    stopSimulation() {
+      this.simRunning = false;
+      this.simPaused = false;
+      for (const b of this.boards) {
+        b.runtime.stop();
+        if (b.physics) {
+          b.physics.stopMotor(2);
+          b.physics.vx = 0;
+          b.physics.vz = 0;
+          b.physics.omega = 0;
+        }
+      }
+      this._updateSimStatusUI();
+    }
+
+    resetRobotsPosition() {
+      const sp = this.trackSurface.spawnPose;
+      let robotIdx = 0;
+      for (const b of this.boards) {
+        if (!b.physics) continue;
+        const offset = robotIdx * 0.14;
+        b.physics.reset(sp.x, sp.z - offset, sp.theta);
+        b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
+        robotIdx++;
+      }
+      this.scene3D.clearTrail();
+    }
+
+    _updateSimStatusUI() {
+      const pill = document.getElementById('sim-status-pill');
+      const txt = document.getElementById('sim-status-text');
+      const pauseBtn = document.getElementById('btn-pause');
+      pill.classList.remove('is-running', 'is-paused');
+      if (this.simRunning && !this.simPaused) {
+        pill.classList.add('is-running');
+        txt.textContent = 'En cours';
+        pauseBtn.textContent = '⏸ Pause';
+      } else if (this.simRunning && this.simPaused) {
+        pill.classList.add('is-paused');
+        txt.textContent = 'En pause';
+        pauseBtn.textContent = '▶ Reprendre';
+      } else {
+        txt.textContent = 'Arrêté';
+        pauseBtn.textContent = '⏸ Pause';
+      }
+    }
+
+    _commitDirectEditorText() {
+      const b = this.getBoard(this.activeBoardId);
+      if (!b) return;
+      const ta = document.getElementById('code-textarea');
+      if (b.lang === 'py') b.codePy = ta.value;
+      else b.codeTs = ta.value;
+    }
+
+    _onGamepadEvent(ev) {
+      const gpBoard = this.getGamepadBoard();
+      if (!gpBoard) return;
+      if (ev.type === 'button') {
+        if (ev.code === 'A' || ev.code === 'B') {
+          gpBoard.runtime.setButton(ev.code, ev.pressed);
+        }
+        gpBoard.runtime.notifyGamepadPinEvent(ev.pin, ev.pressed);
+      }
+    }
+
+    _on3DButton(robotId, button, pressed) {
+      const b = this.getBoard(robotId);
+      if (!b) return;
+      if (button === 'RESET') {
+        if (pressed) {
+          this.toast(`Reset micro:bit (${b.name})`, 'info');
+          if (this.simRunning) this._restartBoardRuntime(b);
+        }
+        return;
+      }
+      b.runtime.setButton(button, pressed);
+    }
+
+    _onDragRobot(robotId, wx, wz, shiftKey) {
+      const b = this.getBoard(robotId);
+      if (!b || !b.physics) return;
+      if (shiftKey) {
+        b.physics.theta = Math.atan2(wx - b.physics.x, wz - b.physics.z);
+      } else {
+        b.physics.x = Math.max(-0.92, Math.min(0.92, wx));
+        b.physics.z = Math.max(-0.92, Math.min(0.92, wz));
+        b.physics.vx = 0;
+        b.physics.vz = 0;
+        b.physics.omega = 0;
+      }
+      b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
+    }
+
+    _onRotateRobot(robotId, deltaAngle) {
+      const b = this.getBoard(robotId);
+      if (!b || !b.physics) return;
+      b.physics.theta += deltaAngle;
+      b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
+    }
+
+    async importUploadedFile(file) {
+      const b = this.getBoard(this.activeBoardId);
+      if (!b || !file) return;
+      const text = await file.text();
+      const lower = file.name.toLowerCase();
+
+      if (lower.endsWith('.hex')) {
+        // Send to MakeCode iframe too if ready
+        this.mcBridge.importHexFile(b.id, file.name, text);
+        try {
+          const extracted = await global.MicrobitHexCodec.extractProjectFromHex(text);
+          b.files = extracted.files;
+          if (extracted.files['main.ts']) {
+            b.codeTs = extracted.files['main.ts'];
+            b.lang = 'ts';
+          }
+          if (extracted.files['main.py']) {
+            b.codePy = extracted.files['main.py'];
+            if (!extracted.files['main.ts']) b.lang = 'py';
+          }
+          this._refreshDirectEditor();
+          this.toast(`Fichier .hex importé (${extracted.name}) sur ${b.name}`, 'info');
+          if (this.simRunning) this._restartBoardRuntime(b);
+        } catch (err) {
+          this.toast(`Import .hex : ${err.message}`, 'error');
+        }
+      } else if (lower.endsWith('.py')) {
+        b.codePy = text;
+        b.lang = 'py';
+        this.mcBridge.importCode(b.id, b.name, b.role, b.codeTs, b.codePy);
+        this._refreshDirectEditor();
+        this.toast(`Fichier Python importé : ${file.name}`, 'info');
+        if (this.simRunning) this._restartBoardRuntime(b);
+      } else {
+        b.codeTs = text;
+        b.lang = 'ts';
+        this.mcBridge.importCode(b.id, b.name, b.role, b.codeTs, b.codePy);
+        this._refreshDirectEditor();
+        this.toast(`Code TS/JS importé : ${file.name}`, 'info');
+        if (this.simRunning) this._restartBoardRuntime(b);
+      }
+    }
+
+    async exportActiveBoardHex() {
+      const b = this.getBoard(this.activeBoardId);
+      if (!b) return;
+      this._commitDirectEditorText();
+
+      // If MakeCode iframe is ready, ask MakeCode to compile a real flashable ARM Universal Hex!
+      if (b.mcReady && this.mcBridge.requestCompileHex(b.id)) {
+        this.toast(`Compilation Universal .hex via MakeCode (${b.name})…`, 'info');
+        return;
+      }
+
+      // Fallback: build a valid PXT source-embedded .hex importable directly in MakeCode
+      const files = {
+        'pxt.json': this.mcBridge.buildPxtJson(b.name, b.role),
+        'main.ts': b.codeTs,
+        'main.py': b.codePy,
+        'main.blocks': '<xml xmlns="https://developers.google.com/blockly/xml"></xml>',
+        'README.md': `# ${b.name}\n`
+      };
+      const hexStr = await global.MicrobitHexCodec.buildPortablePxtHex(files, b.name);
+      const safe = b.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+      this._triggerDownload(hexStr, `${safe}.hex`, 'application/octet-stream');
+      this.toast(`Fichier .hex PXT exporté (${safe}.hex) — importable dans MakeCode pour flash réel.`, 'info');
+    }
+
+    _triggerDownload(content, filename, mime) {
+      const blob = new Blob([content], { type: mime });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    }
+
+    _appendRadioPacket(entry) {
+      this.radioPacketCount++;
+      document.getElementById('radio-count-badge').textContent = `(${this.radioPacketCount})`;
+      const list = document.getElementById('radio-log-list');
+      if (this.radioPacketCount === 1) list.innerHTML = '';
+
+      const row = document.createElement('div');
+      row.className = 'log-row';
+      const payload = entry.kind === 'value'
+        ? `${entry.name} = ${entry.value}`
+        : `${entry.kind}: ${entry.value}`;
+      const rxText = entry.deliveredTo.length ? `→ ${entry.deliveredTo.join(', ')}` : '→ (aucun récepteur)';
+      row.innerHTML = `<span class="log-time">${entry.time}</span><span class="log-tag">[G${entry.group}] ${entry.fromName}</span><span class="log-val">${payload} <span style="color:var(--text-muted)">${rxText}</span></span>`;
+      list.prepend(row);
+      while (list.children.length > 80) list.removeChild(list.lastChild);
+    }
+
+    _appendSerialLog(srcName, msg) {
+      const list = document.getElementById('serial-log-list');
+      const t = new Date().toLocaleTimeString('fr-FR', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const row = document.createElement('div');
+      row.className = 'log-row';
+      const isErr = msg.startsWith('[ERR]');
+      row.innerHTML = `<span class="log-time">${t}</span><span class="log-tag">${srcName}</span><span class="${isErr ? 'log-err' : 'log-val'}"></span>`;
+      row.lastElementChild.textContent = msg;
+      list.prepend(row);
+      while (list.children.length > 100) list.removeChild(list.lastChild);
+    }
+
+    toast(message, type = 'success') {
+      const stack = document.getElementById('toast-stack');
+      // Avoid stacking identical toasts
+      for (const child of Array.from(stack.children)) {
+        if (child.textContent === message) return;
+      }
+      while (stack.children.length >= 2) {
+        stack.removeChild(stack.firstChild);
+      }
+      const el = document.createElement('div');
+      el.className = 'toast' + (type === 'error' ? ' is-error' : type === 'info' ? ' is-info' : '');
+      el.textContent = message;
+      stack.appendChild(el);
+      setTimeout(() => el.remove(), 3000);
+    }
+
+    _openAddBoardModal() {
+      const modal = document.getElementById('add-board-modal');
+      document.getElementById('new-board-name').value = `micro:bit #${this.boards.length + 1}`;
+      modal.classList.add('is-open');
+    }
+
+    _bindUI() {
+      // Transport buttons
+      document.getElementById('btn-run').addEventListener('click', () => this.startSimulation());
+      document.getElementById('btn-pause').addEventListener('click', () => this.pauseSimulation());
+      document.getElementById('btn-step').addEventListener('click', () => this.stepSimulation());
+      document.getElementById('btn-stop').addEventListener('click', () => this.stopSimulation());
+      document.getElementById('btn-reset-pos').addEventListener('click', () => this.resetRobotsPosition());
+
+      // Preset loader
+      document.getElementById('btn-load-preset').addEventListener('click', () => {
+        const id = document.getElementById('preset-select').value;
+        this.loadPreset(id, true);
+      });
+      document.getElementById('preset-select').addEventListener('change', (e) => {
+        this.loadPreset(e.target.value, true);
+      });
+
+      // Audio Mute
+      document.getElementById('btn-mute').addEventListener('click', (e) => {
+        const muted = !global.MicrobitAudio.muted;
+        global.MicrobitAudio.setMuted(muted);
+        e.currentTarget.textContent = muted ? '🔇' : '🔊';
+      });
+
+      // Import / Export .hex
+      const fileInput = document.getElementById('file-import-input');
+      document.getElementById('btn-import-file').addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', () => {
+        if (fileInput.files[0]) this.importUploadedFile(fileInput.files[0]);
+        fileInput.value = '';
+      });
+      document.getElementById('btn-export-hex').addEventListener('click', () => this.exportActiveBoardHex());
+
+      // Drag & drop files anywhere on page
+      const dropOverlay = document.getElementById('drop-overlay');
+      let dragDepth = 0;
+      window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; dropOverlay.classList.add('is-visible'); });
+      window.addEventListener('dragover', (e) => e.preventDefault());
+      window.addEventListener('dragleave', () => { dragDepth--; if (dragDepth <= 0) { dragDepth = 0; dropOverlay.classList.remove('is-visible'); } });
+      window.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dragDepth = 0;
+        dropOverlay.classList.remove('is-visible');
+        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+          this.importUploadedFile(e.dataTransfer.files[0]);
+        }
+      });
+
+      // IDE View Switcher (MakeCode iframe vs Direct Code Editor)
+      document.querySelectorAll('#ide-view-switch button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          this.ideView = btn.dataset.view;
+          document.querySelectorAll('#ide-view-switch button').forEach(b => b.classList.toggle('is-active', b === btn));
+          const mcHost = document.getElementById('makecode-host');
+          const codeWrap = document.getElementById('code-editor-wrap');
+          if (this.ideView === 'code') {
+            mcHost.style.display = 'none';
+            codeWrap.classList.add('is-visible');
+            this._refreshDirectEditor();
+          } else {
+            codeWrap.classList.remove('is-visible');
+            mcHost.style.display = 'block';
+          }
+        });
+      });
+
+      // Language Switcher (Blocks / TS / Python)
+      document.querySelectorAll('#mc-lang-switch button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const lang = btn.dataset.lang;
+          const b = this.getBoard(this.activeBoardId);
+          if (!b) return;
+          this._commitDirectEditorText();
+          if (lang === 'blocks') {
+            this.mcBridge.switchEditor(b.id, 'blocks');
+            // Switch to MakeCode view so blocks are visible
+            document.querySelector('#ide-view-switch button[data-view="makecode"]').click();
+          } else {
+            b.lang = lang;
+            this.mcBridge.switchEditor(b.id, lang);
+            this._refreshDirectEditor();
+          }
+          document.querySelectorAll('#mc-lang-switch button').forEach(x => x.classList.toggle('is-active', x === btn));
+        });
+      });
+
+      document.getElementById('btn-mc-ext').addEventListener('click', () => {
+        if (this.activeBoardId) this.mcBridge.openExtensions(this.activeBoardId);
+      });
+      document.getElementById('btn-sync-mc').addEventListener('click', () => {
+        if (this.activeBoardId) {
+          this.mcBridge.requestSave(this.activeBoardId);
+          this.toast('Synchronisation demandée à MakeCode…', 'info');
+        }
+      });
+
+      document.getElementById('btn-push-to-mc').addEventListener('click', () => {
+        const b = this.getBoard(this.activeBoardId);
+        if (!b) return;
+        this._commitDirectEditorText();
+        this.mcBridge.importCode(b.id, b.name, b.role, b.codeTs, b.codePy);
+        this.toast('Code envoyé vers Microsoft MakeCode !', 'info');
+      });
+
+      document.getElementById('btn-apply-run').addEventListener('click', () => {
+        this._commitDirectEditorText();
+        this.startSimulation();
+      });
+
+      // Camera mode buttons
+      document.querySelectorAll('#cam-mode-bar button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('#cam-mode-bar button').forEach(x => x.classList.toggle('is-active', x === btn));
+          this.scene3D.setCameraMode(btn.dataset.cam);
+        });
+      });
+
+      // Quick preset track selector
+      document.getElementById('quick-track-select').addEventListener('change', (e) => {
+        this.trackSurface.loadPresetTrack(e.target.value, this.scene3D.lineWidthMm);
+        this.resetRobotsPosition();
+      });
+
+      // Visual overlays
+      document.getElementById('btn-toggle-us').addEventListener('click', (e) => {
+        this.scene3D.showUltrasonic = !this.scene3D.showUltrasonic;
+        e.currentTarget.classList.toggle('is-active', this.scene3D.showUltrasonic);
+      });
+      document.getElementById('btn-toggle-trail').addEventListener('click', (e) => {
+        this.scene3D.showTrail = !this.scene3D.showTrail;
+        e.currentTarget.classList.toggle('is-active', this.scene3D.showTrail);
+      });
+      document.getElementById('btn-clear-trail').addEventListener('click', () => this.scene3D.clearTrail());
+
+      // Toggle Track Editor Mode
+      document.getElementById('btn-toggle-editor').addEventListener('click', (e) => {
+        const active = !this.scene3D.editorActive;
+        this.scene3D.setEditorMode(active);
+        e.currentTarget.classList.toggle('btn-active', active);
+        document.getElementById('track-editor-bar').classList.toggle('is-visible', active);
+        document.getElementById('vp-hint').textContent = active
+          ? 'Mode Éditeur : Dessinez directement sur le sol 3D ou cliquez pour placer des obstacles'
+          : 'Glisser le robot pour déplacer · Molette/Shift pour pivoter · Cliquer A / B / Logo sur le micro:bit 3D';
+      });
+
+      // Track Editor tools
+      document.querySelectorAll('#track-editor-bar [data-tool]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('#track-editor-bar [data-tool]').forEach(x => x.classList.remove('btn-active'));
+          btn.classList.add('btn-active');
+          this.scene3D.setEditorMode(true, btn.dataset.tool);
+        });
+      });
+
+      const lwSlider = document.getElementById('te-line-width');
+      lwSlider.addEventListener('input', () => {
+        this.scene3D.lineWidthMm = Number(lwSlider.value);
+        document.getElementById('te-line-width-val').textContent = `${lwSlider.value}mm`;
+      });
+
+      document.getElementById('te-clear-floor').addEventListener('click', () => {
+        this.trackSurface.clearFloor();
+        this.trackSurface.obstacles = [];
+        this.trackSurface.refreshImageData();
+      });
+
+      const teImgInput = document.getElementById('te-img-input');
+      document.getElementById('te-import-img').addEventListener('click', () => teImgInput.click());
+      teImgInput.addEventListener('change', () => {
+        const f = teImgInput.files[0];
+        if (!f) return;
+        const img = new Image();
+        img.onload = () => {
+          this.trackSurface.importImage(img);
+          this.toast('Image piste importée comme texture physique IR !', 'info');
+        };
+        img.src = URL.createObjectURL(f);
+        teImgInput.value = '';
+      });
+
+      document.getElementById('te-export-json').addEventListener('click', () => {
+        this._triggerDownload(this.trackSurface.exportJSON(), 'maqueen_track.json', 'application/json');
+        this.toast('Piste & obstacles exportés en JSON', 'info');
+      });
+
+      const teJsonInput = document.getElementById('te-json-input');
+      document.getElementById('te-import-json').addEventListener('click', () => teJsonInput.click());
+      teJsonInput.addEventListener('change', async () => {
+        const f = teJsonInput.files[0];
+        if (!f) return;
+        try {
+          await this.trackSurface.importJSON(await f.text());
+          this.resetRobotsPosition();
+          this.toast('Piste JSON chargée avec succès', 'info');
+        } catch (err) {
+          this.toast('Erreur JSON piste : ' + err.message, 'error');
+        }
+        teJsonInput.value = '';
+      });
+
+      // Toggle Gamepad Dock
+      document.getElementById('btn-toggle-gamepad').addEventListener('click', (e) => {
+        const gp = document.getElementById('pane-gamepad');
+        const hidden = gp.classList.toggle('is-hidden');
+        e.currentTarget.classList.toggle('btn-active', !hidden);
+        this.scene3D.resize();
+      });
+
+      // Bottom Drawer Tabs & Collapse
+      document.querySelectorAll('#drawer-tabs .drawer-tab').forEach(tab => {
+        tab.addEventListener('click', () => {
+          document.querySelectorAll('#drawer-tabs .drawer-tab').forEach(x => x.classList.toggle('is-active', x === tab));
+          document.querySelectorAll('.drawer-panel').forEach(p => p.classList.toggle('is-active', p.id === `panel-${tab.dataset.tab}`));
+          document.getElementById('studio-drawer').classList.remove('is-collapsed');
+          this.scene3D.resize();
+        });
+      });
+
+      document.getElementById('btn-drawer-toggle').addEventListener('click', (e) => {
+        const d = document.getElementById('studio-drawer');
+        const collapsed = d.classList.toggle('is-collapsed');
+        e.currentTarget.textContent = collapsed ? '▴' : '▾';
+        this.scene3D.resize();
+      });
+
+      document.getElementById('btn-clear-radio').addEventListener('click', () => {
+        this.radioBus.clearLog();
+        this.radioPacketCount = 0;
+        document.getElementById('radio-count-badge').textContent = '(0)';
+        document.getElementById('radio-log-list').innerHTML = '';
+      });
+
+      document.getElementById('btn-clear-serial').addEventListener('click', () => {
+        document.getElementById('serial-log-list').innerHTML = '';
+      });
+
+      // Physics Calibration Sliders
+      const bindPhysSlider = (id, valId, paramKey, transform, fmt) => {
+        const sl = document.getElementById(id);
+        sl.addEventListener('input', () => {
+          const raw = Number(sl.value);
+          document.getElementById(valId).textContent = fmt(raw);
+          for (const b of this.boards) {
+            if (b.physics) b.physics.setParam(paramKey, transform(raw));
+          }
+        });
+      };
+      bindPhysSlider('sl-voltage', 'val-voltage', 'batteryVoltage', v => v, v => `${v.toFixed(1)} V`);
+      bindPhysSlider('sl-mass', 'val-mass', 'mass', v => v / 1000, v => `${v} g`);
+      bindPhysSlider('sl-grip', 'val-grip', 'grip', v => v, v => v.toFixed(2));
+      bindPhysSlider('sl-asym', 'val-asym', 'motorAsymmetry', v => v / 100, v => `${v >= 0 ? '+' : ''}${v.toFixed(1)}%`);
+      bindPhysSlider('sl-deadzone', 'val-deadzone', 'pwmDeadzone', v => v, v => `${v} PWM`);
+      bindPhysSlider('sl-tau', 'val-tau', 'motorTau', v => v / 1000, v => `${v} ms`);
+
+      document.getElementById('btn-reset-phys').addEventListener('click', () => {
+        const defaults = { 'sl-voltage': 4.5, 'sl-mass': 128, 'sl-grip': 0.85, 'sl-asym': 1.2, 'sl-deadzone': 24, 'sl-tau': 65 };
+        for (const [k, v] of Object.entries(defaults)) {
+          const el = document.getElementById(k);
+          el.value = v;
+          el.dispatchEvent(new Event('input'));
+        }
+        this.toast('Paramètres physiques Maqueen Lite V4.2 restaurés', 'info');
+      });
+
+      // Add micro:bit Modal
+      const modal = document.getElementById('add-board-modal');
+      document.getElementById('btn-cancel-add-board').addEventListener('click', () => modal.classList.remove('is-open'));
+      document.getElementById('btn-confirm-add-board').addEventListener('click', () => {
+        const name = document.getElementById('new-board-name').value.trim() || `micro:bit #${this.boards.length + 1}`;
+        const role = document.getElementById('new-board-role').value;
+        const nb = this.addBoard({ name, role });
+        this.selectBoard(nb.id);
+        modal.classList.remove('is-open');
+        this.toast(`Carte ajoutée : ${nb.name}`, 'info');
+      });
+
+      // Resizable Splitters
+      this._initSplitters();
+    }
+
+    _initSplitters() {
+      const bindSplitter = (splitterId, targetEl, invert = false) => {
+        const sp = document.getElementById(splitterId);
+        let active = false;
+        let startX = 0;
+        let startW = 0;
+        sp.addEventListener('pointerdown', (e) => {
+          active = true;
+          startX = e.clientX;
+          startW = targetEl.getBoundingClientRect().width;
+          sp.classList.add('is-dragging');
+          document.body.style.userSelect = 'none';
+          // Prevent iframes from swallowing pointer events during resize
+          document.querySelectorAll('iframe').forEach(f => (f.style.pointerEvents = 'none'));
+        });
+        window.addEventListener('pointermove', (e) => {
+          if (!active) return;
+          const dx = e.clientX - startX;
+          const newW = Math.max(240, Math.min(window.innerWidth * 0.65, startW + (invert ? -dx : dx)));
+          targetEl.style.width = `${newW}px`;
+          this.scene3D.resize();
+        });
+        window.addEventListener('pointerup', () => {
+          if (!active) return;
+          active = false;
+          sp.classList.remove('is-dragging');
+          document.body.style.userSelect = '';
+          document.querySelectorAll('iframe').forEach(f => (f.style.pointerEvents = 'auto'));
+        });
+      };
+      bindSplitter('splitter-left', document.getElementById('pane-ide'), false);
+      bindSplitter('splitter-right', document.getElementById('pane-gamepad'), true);
+    }
+
+    _updateIRZoomCanvas(physics) {
+      const canvas = document.getElementById('ir-zoom-canvas');
+      if (!canvas || !physics) return;
+      const ctx = canvas.getContext('2d');
+      const w = canvas.width;
+      const h = canvas.height;
+
+      // Sample a 6cm x 4.7cm patch centered under Maqueen's IR nose, rotated with robot heading!
+      const posCenter = physics.getWorldPointFromLocal(0, physics.params.irForwardOffset);
+      const pxPerM = this.trackSurface.pxPerMeter;
+      const srcCenter = this.trackSurface.worldToPx(posCenter.x, posCenter.z);
+
+      ctx.save();
+      ctx.fillStyle = '#0b0e14';
+      ctx.fillRect(0, 0, w, h);
+      ctx.translate(w / 2, h / 2);
+      // Rotate so robot's forward (+Z local) points UP on the PIP canvas
+      // World forward is (sin(theta), cos(theta)); in canvas coords +Y is +Z world, +X is +X world.
+      // So forward vector on track canvas is (sin(theta), cos(theta)), angle from +Y is theta.
+      // To point it UP (-Y canvas), rotate by (theta - PI)
+      ctx.rotate(physics.theta - Math.PI);
+      const scale = 1.9;
+      ctx.scale(scale, scale);
+      ctx.drawImage(this.trackSurface.canvas, -srcCenter.px, -srcCenter.py);
+      ctx.restore();
+
+      // Draw exact IR Left & Right sensor reticles (spaced +/- 7.25mm * scale * pxPerM/1000)
+      const halfSpanPx = physics.params.irHalfSpacing * pxPerM * scale;
+      // Left sensor is on left side of PIP (-X), Right on (+X)
+      const drawReticle = (cx, cy, val) => {
+        ctx.beginPath();
+        ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+        ctx.strokeStyle = val === 0 ? '#10b981' : '#ef4444';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = val === 0 ? 'rgba(16,185,129,0.35)' : 'rgba(239,68,68,0.22)';
+        ctx.fill();
+      };
+      drawReticle(w / 2 - halfSpanPx, h / 2, physics.irLeft);
+      drawReticle(w / 2 + halfSpanPx, h / 2, physics.irRight);
+
+      // Update PIP readout badges
+      const elL = document.getElementById('pip-ir-l');
+      const elR = document.getElementById('pip-ir-r');
+      elL.textContent = String(physics.irLeft);
+      elL.className = physics.irLeft === 0 ? 'ir-badge-0' : 'ir-badge-1';
+      elR.textContent = String(physics.irRight);
+      elR.className = physics.irRight === 0 ? 'ir-badge-0' : 'ir-badge-1';
+    }
+
+    _updateTelemetryUI(physics) {
+      if (!physics) return;
+      const vCmS = physics.vForward * 100;
+      const latCmS = Math.abs(physics.vLateral) * 100;
+      const omegaDeg = (physics.omega * 180) / Math.PI;
+      const headingDeg = (((physics.theta * 180) / Math.PI) % 360 + 360) % 360;
+
+      document.getElementById('tel-speed').textContent = `${vCmS.toFixed(1)} cm/s`;
+      document.getElementById('tel-slip').textContent = `Dérive lat.: ${latCmS.toFixed(1)} cm/s`;
+      document.getElementById('tel-omega').textContent = `${omegaDeg.toFixed(0)} deg/s`;
+      document.getElementById('tel-heading').textContent = `Cap: ${headingDeg.toFixed(0)}°`;
+
+      document.getElementById('tel-m1').textContent = `${physics.cmdLeft} PWM`;
+      document.getElementById('tel-m2').textContent = `${physics.cmdRight} PWM`;
+      document.getElementById('bar-m1').style.width = `${(Math.abs(physics.cmdLeft) / 255) * 100}%`;
+      document.getElementById('bar-m1').style.background = physics.cmdLeft < 0 ? '#f59e0b' : '#10b981';
+      document.getElementById('bar-m2').style.width = `${(Math.abs(physics.cmdRight) / 255) * 100}%`;
+      document.getElementById('bar-m2').style.background = physics.cmdRight < 0 ? '#f59e0b' : '#10b981';
+
+      document.getElementById('tel-ir').textContent = `G:${physics.irLeft} · D:${physics.irRight}`;
+      document.getElementById('tel-ir-lum').textContent = `Lum: ${Math.round(physics.irLeftLum * 100)}% / ${Math.round(physics.irRightLum * 100)}%`;
+      document.getElementById('tel-us').textContent = `${physics.ultrasonicCm} cm`;
+      document.getElementById('tel-pos').textContent = `X:${(physics.x * 100).toFixed(1)} Z:${(physics.z * 100).toFixed(1)} cm`;
+    }
+
+    _loop(now) {
+      const dt = Math.min(0.05, Math.max(0.001, (now - this._lastFrameTime) / 1000));
+      this._lastFrameTime = now;
+
+      // FPS measurement
+      this._fpsFrames++;
+      if (now - this._fpsLast >= 500) {
+        this._currentFps = Math.round((this._fpsFrames * 1000) / (now - this._fpsLast));
+        this._fpsFrames = 0;
+        this._fpsLast = now;
+        document.getElementById('fps-badge').textContent = `${this._currentFps} FPS · 240 Hz`;
+      }
+
+      // 1. Update Gamepad UI + Keyboard + Web Gamepad API
+      const gpBoard = this.getGamepadBoard();
+      this.gamepadUI.update(gpBoard ? gpBoard.runtime.state : null);
+
+      // 2. Step Physics for all robot boards (when running & unpaused)
+      const robotRenderList = [];
+      for (const b of this.boards) {
+        if (!b.physics) continue;
+        if (this.simRunning && !this.simPaused) {
+          b.physics.step(dt, this.trackSurface, this.trackSurface.obstacles);
+        } else {
+          b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
+        }
+        robotRenderList.push({
+          id: b.id,
+          accentColor: b.accentColor,
+          physics: b.physics,
+          mbState: b.runtime.state
+        });
+      }
+
+      // 3. Render 3D scene + update trail + telemetry
+      const primaryBoard = this.getPrimaryRobotBoard();
+      const primaryPhysics = primaryBoard ? primaryBoard.physics : null;
+      if (primaryPhysics && this.simRunning && !this.simPaused) {
+        this.scene3D.pushTrailPoint(primaryPhysics.x, primaryPhysics.z, primaryPhysics.vForward * 100);
+      }
+
+      this.scene3D.render(primaryPhysics, robotRenderList);
+      this._updateIRZoomCanvas(primaryPhysics);
+      this._updateTelemetryUI(primaryPhysics);
+
+      requestAnimationFrame((t) => this._loop(t));
+    }
+  }
+
+  window.addEventListener('DOMContentLoaded', () => {
+    global.maqueenApp = new MaqueenStudioApp();
+  });
+})(window);

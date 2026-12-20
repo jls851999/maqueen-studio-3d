@@ -1,0 +1,7 @@
+# Archives & OS/Editor files
+*.zip
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
