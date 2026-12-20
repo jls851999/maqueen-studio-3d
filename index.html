@@ -4,11 +4,80 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Maqueen Studio 3D — Simulateur BBC micro:bit, DFRobot Maqueen Lite V4.2 & Gamepad</title>
-  <meta name="description" content="Simulateur Web 3D physiquement fidèle pour BBC micro:bit V2, robot DFRobot Maqueen Lite V4.2 et télécommande Gamepad DFR0536 avec IDE Microsoft MakeCode intégré." />
+  <meta name="description" content="Simulateur 3D gratuit et open source pour BBC micro:bit V2 et le robot DFRobot Maqueen Lite : programmez en blocs, JavaScript ou Python avec Microsoft MakeCode, testez suivi de ligne, radio et évitement d'obstacles, puis exportez le .hex vers un vrai micro:bit." />
+  <meta name="keywords" content="micro:bit, microbit, Maqueen, DFRobot, simulateur, simulator, MakeCode, robot, robotique, programmation, Python, blocs, SNT, technologie, collège, lycée, éducation, open source" />
+  <meta name="author" content="jls851999" />
+  <meta name="robots" content="index, follow" />
+  <meta name="theme-color" content="#10b981" />
+  <link rel="canonical" href="https://jls851999.github.io/maqueen-studio-3d/" />
+  <link rel="sitemap" type="application/xml" title="Sitemap" href="/maqueen-studio-3d/sitemap.xml" />
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website" />
+  <meta property="og:locale" content="fr_FR" />
+  <meta property="og:site_name" content="Maqueen Studio 3D" />
+  <meta property="og:title" content="Maqueen Studio 3D — Simulateur micro:bit &amp; robot Maqueen gratuit" />
+  <meta property="og:description" content="Simulateur 3D gratuit et open source pour BBC micro:bit V2 et le robot DFRobot Maqueen Lite avec Microsoft MakeCode (Blocs, JS, Python). Suivi de ligne, radio, ultrasons et export .hex." />
+  <meta property="og:url" content="https://jls851999.github.io/maqueen-studio-3d/" />
+  <meta property="og:image" content="https://jls851999.github.io/maqueen-studio-3d/social-preview.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Maqueen Studio 3D — Simulateur 3D gratuit pour BBC micro:bit V2 et robot DFRobot Maqueen Lite" />
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Maqueen Studio 3D — Simulateur micro:bit &amp; robot Maqueen gratuit" />
+  <meta name="twitter:description" content="Simulateur 3D gratuit et open source pour BBC micro:bit V2 et le robot DFRobot Maqueen Lite avec Microsoft MakeCode (Blocs, JS, Python). Suivi de ligne, radio, ultrasons et export .hex." />
+  <meta name="twitter:image" content="https://jls851999.github.io/maqueen-studio-3d/social-preview.png" />
+
+  <!-- Données structurées Schema.org -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Maqueen Studio 3D",
+    "description": "Simulateur 3D gratuit et open source pour BBC micro:bit V2 et le robot DFRobot Maqueen Lite : programmez en blocs, JavaScript ou Python avec Microsoft MakeCode, testez suivi de ligne, radio et évitement d'obstacles, puis exportez le .hex vers un vrai micro:bit.",
+    "url": "https://jls851999.github.io/maqueen-studio-3d/",
+    "image": "https://jls851999.github.io/maqueen-studio-3d/social-preview.png",
+    "applicationCategory": "EducationalApplication",
+    "operatingSystem": "Web",
+    "inLanguage": "fr",
+    "isAccessibleForFree": true,
+    "license": "https://opensource.org/licenses/MIT",
+    "codeRepository": "https://github.com/jls851999/maqueen-studio-3d",
+    "author": {
+      "@type": "Person",
+      "name": "jls851999",
+      "url": "https://github.com/jls851999"
+    },
+    "audience": {
+      "@type": "EducationalAudience",
+      "educationalRole": ["teacher", "student"],
+      "audienceType": "Enseignants (technologie au collège, SNT au lycée), élèves et clubs de robotique"
+    },
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "EUR"
+    }
+  }
+  </script>
+
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310b981'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='14' fill='%23052e1e'%3EMQ%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="css/studio.css" />
 </head>
 <body>
+  <noscript>
+    <div style="max-width:780px;margin:2rem auto;padding:1.5rem;background:#131922;color:#eef2f7;border:1px solid #2b3545;border-radius:10px;font-family:sans-serif;line-height:1.6;">
+      <h1>Maqueen Studio 3D — Simulateur 3D gratuit pour BBC micro:bit V2 &amp; robot DFRobot Maqueen Lite</h1>
+      <p>
+        Maqueen Studio 3D est un simulateur web 3D gratuit, open source (licence MIT), sans installation et sans compte, conçu pour les cours de technologie au collège, de SNT au lycée et les clubs de robotique. Il intègre l'éditeur officiel Microsoft MakeCode (Blocs, JavaScript/TypeScript et Python) pour programmer plusieurs cartes BBC micro:bit V2, un robot DFRobot Maqueen Lite V4.2 et une télécommande Gamepad DFR0536, tester des programmes d'exemple prêts à l'emploi (suivi de ligne, pilotage radio, évitement d'obstacles par ultrasons) et exporter directement un fichier Universal .hex vers un vrai micro:bit. Activez JavaScript dans votre navigateur pour lancer le simulateur 3D.
+      </p>
+      <p>
+        Code source et documentation : <a href="https://github.com/jls851999/maqueen-studio-3d" style="color:#10b981;">https://github.com/jls851999/maqueen-studio-3d</a>
+      </p>
+    </div>
+  </noscript>
   <div class="app-shell">
     <!-- Top Studio Header Toolbar -->
     <header class="topbar">

@@ -2,10 +2,15 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Live Demo](https://img.shields.io/badge/Démo%20en%20ligne-GitHub%20Pages-06b6d4.svg)](https://jls851999.github.io/maqueen-studio-3d/)
+&nbsp;·&nbsp; [🇬🇧 English version](README.en.md)
+
+![Aperçu Maqueen Studio 3D](social-preview.png)
 
 Simulateur web 3D physiquement fidèle pour programmer plusieurs cartes **BBC micro:bit V2** dans **Microsoft MakeCode** (Blocs, TypeScript/JavaScript et Python), tester un robot **DFRobot Maqueen Lite V4.2** et une **télécommande Gamepad DFR0536 V4.0**, puis exporter directement un fichier **Universal `.hex`** flashable sur un vrai micro:bit.
 
 👉 **Accès direct en ligne :** **https://jls851999.github.io/maqueen-studio-3d/**
+
+**Gratuit, open source, sans installation ni compte, aucune donnée collectée** — pensé pour les profs de technologie et de SNT, les élèves et les clubs de robotique.
 
 ---
 
