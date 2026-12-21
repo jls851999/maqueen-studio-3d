@@ -196,7 +196,7 @@
       if (m) {
         const fnName = m[1];
         const params = m[2].replace(/:\s*[^,)]+/g, '');
-        out.push(`${pad}async function ${fnName}(${params}) {`);
+        out.push(`${pad}function ${fnName}(${params}) {`);
         indentStack.push(indent + 1);
         continue;
       }
@@ -270,6 +270,246 @@
   }
 
   /**
+   * Advance index past a JS string literal or comment if starting at one.
+   */
+  function skipStringOrComment(src, i) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < src.length && src[i] !== '\n') i++;
+      return i;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      return Math.min(src.length, i + 2);
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < src.length) {
+        if (src[i] === '\\') { i += 2; continue; }
+        if (src[i] === quote) return i + 1;
+        i++;
+      }
+      return src.length;
+    }
+    return -1;
+  }
+
+  function findMatchingDelim(src, openIdx, openCh, closeCh) {
+    let depth = 0;
+    let i = openIdx;
+    while (i < src.length) {
+      const skipped = skipStringOrComment(src, i);
+      if (skipped !== -1) { i = skipped; continue; }
+      if (src[i] === openCh) depth++;
+      else if (src[i] === closeCh) {
+        depth--;
+        if (depth === 0) return i;
+      }
+      i++;
+    }
+    return -1;
+  }
+
+  function isIdentChar(ch) {
+    return !!ch && /[a-zA-Z0-9_$]/.test(ch);
+  }
+
+  function isPrecededByWord(src, idx, word) {
+    let j = idx - 1;
+    while (j >= 0 && /\s/.test(src[j])) j--;
+    const start = j - word.length + 1;
+    if (start < 0) return false;
+    if (src.slice(start, j + 1) !== word) return false;
+    return !isIdentChar(src[start - 1]);
+  }
+
+  function isPrecededByChar(src, idx, ch) {
+    let j = idx - 1;
+    while (j >= 0 && /\s/.test(src[j])) j--;
+    return j >= 0 && src[j] === ch;
+  }
+
+  /**
+   * Check whether a function body { ... } contains an `await` at its own scope
+   * (skipping strings, comments, and nested function bodies).
+   */
+  function bodyContainsDirectAwait(src, openBrace, closeBrace) {
+    let i = openBrace + 1;
+    while (i < closeBrace) {
+      const skipped = skipStringOrComment(src, i);
+      if (skipped !== -1) { i = skipped; continue; }
+
+      // Skip nested function(...) { ... }
+      if (src.startsWith('function', i) && !isIdentChar(src[i - 1]) && !isIdentChar(src[i + 8])) {
+        const paren = src.indexOf('(', i + 8);
+        if (paren !== -1 && paren < closeBrace) {
+          const closeParen = findMatchingDelim(src, paren, '(', ')');
+          if (closeParen !== -1 && closeParen < closeBrace) {
+            let b = closeParen + 1;
+            while (b < closeBrace && /\s/.test(src[b])) b++;
+            if (src[b] === '{') {
+              const endB = findMatchingDelim(src, b, '{', '}');
+              if (endB !== -1) { i = endB + 1; continue; }
+            }
+          }
+        }
+      }
+
+      // Skip nested arrow (...) => { ... }
+      if (src[i] === '(') {
+        const closeParen = findMatchingDelim(src, i, '(', ')');
+        if (closeParen !== -1 && closeParen < closeBrace) {
+          let k = closeParen + 1;
+          while (k < closeBrace && /\s/.test(src[k])) k++;
+          if (src.startsWith('=>', k)) {
+            k += 2;
+            while (k < closeBrace && /\s/.test(src[k])) k++;
+            if (src[k] === '{') {
+              const endB = findMatchingDelim(src, k, '{', '}');
+              if (endB !== -1) { i = endB + 1; continue; }
+            }
+          }
+        }
+      }
+
+      if (src.startsWith('await', i) && !isIdentChar(src[i - 1]) && !isIdentChar(src[i + 5])) {
+        return true;
+      }
+      i++;
+    }
+    return false;
+  }
+
+  /**
+   * Promote ONLY functions whose bodies actually contain `await` to `async`,
+   * and await calls to promoted named user functions (iteratively to fixed point).
+   * Synchronous helpers (e.g. lire(), arrondir(), moteurs()) remain synchronous!
+   */
+  function promoteAsyncFunctions(code) {
+    const asyncFuncNames = new Set();
+
+    for (let pass = 0; pass < 8; pass++) {
+      let changed = false;
+      const insertAsyncAt = [];
+
+      let i = 0;
+      while (i < code.length) {
+        const skipped = skipStringOrComment(code, i);
+        if (skipped !== -1) { i = skipped; continue; }
+
+        // 1. function [name](...) { ... }
+        if (code.startsWith('function', i) && !isIdentChar(code[i - 1]) && !isIdentChar(code[i + 8])) {
+          const alreadyAsync = isPrecededByWord(code, i, 'async');
+          let k = i + 8;
+          while (k < code.length && /\s/.test(code[k])) k++;
+          let fnName = '';
+          const nameStart = k;
+          while (k < code.length && isIdentChar(code[k])) k++;
+          if (k > nameStart) fnName = code.slice(nameStart, k);
+          while (k < code.length && /\s/.test(code[k])) k++;
+          if (code[k] === '(') {
+            const closeParen = findMatchingDelim(code, k, '(', ')');
+            if (closeParen !== -1) {
+              let b = closeParen + 1;
+              while (b < code.length && /\s/.test(code[b])) b++;
+              if (code[b] === '{') {
+                const closeBrace = findMatchingDelim(code, b, '{', '}');
+                if (closeBrace !== -1 && bodyContainsDirectAwait(code, b, closeBrace)) {
+                  if (!alreadyAsync) {
+                    insertAsyncAt.push(i);
+                  }
+                  if (fnName && !asyncFuncNames.has(fnName)) {
+                    asyncFuncNames.add(fnName);
+                    changed = true;
+                  }
+                }
+              }
+            }
+          }
+          i += 8;
+          continue;
+        }
+
+        // 2. (...) => { ... }
+        if (code[i] === '(') {
+          const closeParen = findMatchingDelim(code, i, '(', ')');
+          if (closeParen !== -1) {
+            let k = closeParen + 1;
+            while (k < code.length && /\s/.test(code[k])) k++;
+            if (code.startsWith('=>', k)) {
+              const alreadyAsync = isPrecededByWord(code, i, 'async');
+              k += 2;
+              while (k < code.length && /\s/.test(code[k])) k++;
+              if (code[k] === '{') {
+                const closeBrace = findMatchingDelim(code, k, '{', '}');
+                if (closeBrace !== -1 && !alreadyAsync && bodyContainsDirectAwait(code, k, closeBrace)) {
+                  insertAsyncAt.push(i);
+                }
+              }
+            }
+          }
+        }
+
+        i++;
+      }
+
+      if (insertAsyncAt.length > 0) {
+        insertAsyncAt.sort((a, b) => b - a);
+        for (const pos of insertAsyncAt) {
+          code = code.slice(0, pos) + 'async ' + code.slice(pos);
+        }
+        changed = true;
+      }
+
+      // Insert `await ` before calls to any promoted named user functions
+      if (asyncFuncNames.size > 0) {
+        const insertAwaitAt = [];
+        let j = 0;
+        while (j < code.length) {
+          const skipped = skipStringOrComment(code, j);
+          if (skipped !== -1) { j = skipped; continue; }
+          if (isIdentChar(code[j]) && !isIdentChar(code[j - 1])) {
+            let end = j;
+            while (end < code.length && isIdentChar(code[end])) end++;
+            const ident = code.slice(j, end);
+            if (asyncFuncNames.has(ident)) {
+              let after = end;
+              while (after < code.length && /\s/.test(code[after])) after++;
+              if (
+                code[after] === '(' &&
+                !isPrecededByChar(code, j, '.') &&
+                !isPrecededByWord(code, j, 'function') &&
+                !isPrecededByWord(code, j, 'await') &&
+                !isPrecededByWord(code, j, 'new')
+              ) {
+                insertAwaitAt.push(j);
+              }
+            }
+            j = end;
+            continue;
+          }
+          j++;
+        }
+        if (insertAwaitAt.length > 0) {
+          insertAwaitAt.sort((a, b) => b - a);
+          for (const pos of insertAwaitAt) {
+            code = code.slice(0, pos) + 'await ' + code.slice(pos);
+          }
+          changed = true;
+        }
+      }
+
+      if (!changed) break;
+    }
+
+    return code;
+  }
+
+  /**
    * Transform MakeCode TypeScript / JS into cooperative async JS so
    * basic.pause(), loops, and music.playTone() yield cleanly without blocking 60fps.
    */
@@ -287,24 +527,23 @@
       const cleanParams = params.replace(/([a-zA-Z_$]\w*)\s*\??\s*:\s*[^,)=]+/g, '$1');
       return `${pre}${cleanParams}${post}`;
     });
-    // Arrow function params: (x: number, y: number) =>
+    // Arrow function params: (x: number, y: number): number =>
     code = code.replace(/\(([^()]*:[a-zA-Z0-9_$.\[\]<>| ]+[^()]*)\)\s*(?::\s*[a-zA-Z0-9_$.\[\]<>| ]+)?\s*=>/g, (_, params) => {
       const cleanParams = params.replace(/([a-zA-Z_$]\w*)\s*\??\s*:\s*[^,)=]+/g, '$1');
-      return `async (${cleanParams}) =>`;
+      return `(${cleanParams}) =>`;
     });
 
-    // 2. Make all function expressions and declarations async so await works inside callbacks!
-    code = code.replace(/(?<!async\s+)\bfunction\b/g, 'async function');
-    code = code.replace(/(?<!async\s+)(\([^)]*\))\s*=>/g, 'async $1 =>');
+    // 2. Await cooperative blocking MakeCode calls (avoid double-await)
+    code = code.replace(/(?<!await\s+)\b(basic\.(?:pause|showNumber|show_number|showString|show_string|showLeds|show_leds|showIcon|show_icon))\s*\(/g, 'await $1(');
+    code = code.replace(/(?<!await\s+)\b(music\.(?:playTone|play_tone|rest|play))\s*\(/g, 'await $1(');
+    code = code.replace(/(?<!await\s+)\b(joystickbit\.Vibration_Motor)\s*\(/g, 'await $1(');
 
-    // 3. Await cooperative blocking MakeCode calls
-    code = code.replace(/\b(basic\.(?:pause|showNumber|show_number|showString|show_string|showLeds|show_leds|showIcon|show_icon))\s*\(/g, 'await $1(');
-    code = code.replace(/\b(music\.(?:playTone|play_tone|rest|play))\s*\(/g, 'await $1(');
-    code = code.replace(/\b(joystickbit\.Vibration_Motor)\s*\(/g, 'await $1(');
-
-    // 4. Inject cooperative yield inside while/for loops so tight loops never hang the browser
+    // 3. Inject cooperative yield inside while/for loops so tight loops never hang the browser
     code = code.replace(/\b(while\s*\([^)]*\)\s*\{)/g, '$1 await __yield();');
     code = code.replace(/\b(for\s*\([^)]*\)\s*\{)/g, '$1 await __yield();');
+
+    // 4. Promote ONLY functions that contain await (directly or via async user calls) to async
+    code = promoteAsyncFunctions(code);
 
     return code;
   }
@@ -602,8 +841,11 @@
       };
 
       // Enums
-      const DigitalPin = { P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7, P8: 8, P9: 9, P10: 10, P11: 11, P12: 12, P13: 13, P14: 14, P15: 15, P16: 16 };
+      const DigitalPin = { P0: 0, P1: 1, P2: 2, P3: 3, P4: 4, P5: 5, P6: 6, P7: 7, P8: 8, P9: 9, P10: 10, P11: 11, P12: 12, P13: 13, P14: 14, P15: 15, P16: 16, P19: 19, P20: 20 };
       const AnalogPin = { ...DigitalPin };
+      const AnalogReadWritePin = { ...DigitalPin };
+      const TouchPin = { P0: 0, P1: 1, P2: 2 };
+      const SerialPin = { ...DigitalPin, USB_TX: 32, USB_RX: 33 };
       const PinPullMode = { PullDown: 0, PullUp: 1, PullNone: 2 };
       const NumberFormat = { Int8LE: 1, UInt8LE: 2, Int16LE: 3, UInt16LE: 4, Int32LE: 5, Int8BE: 6, UInt8BE: 7, Int16BE: 8, UInt16BE: 9, Int32BE: 10, UInt32LE: 11, UInt32BE: 12 };
       const Button = { A: 'A', B: 'B', AB: 'AB' };
@@ -631,6 +873,13 @@
       const basic = {
         forever(fn) {
           self.foreverHandlers.push(fn);
+          // Spawn fiber immediately (just like MakeCode/CODAL), so forever loops
+          // also run even if top-level contains pauses or a while(true) loop
+          Promise.resolve().then(() => {
+            if (self.running && token === self.runToken) {
+              self._spawnForeverLoop(fn, token, __pause);
+            }
+          });
         },
         async pause(ms) {
           await __pause(ms);
@@ -1058,7 +1307,7 @@
       return {
         basic, led, input, pins, radio, music, serial, neopixel,
         maqueen, gamePad, joystickbit, control,
-        DigitalPin, AnalogPin, PinPullMode, NumberFormat,
+        DigitalPin, AnalogPin, AnalogReadWritePin, TouchPin, SerialPin, PinPullMode, NumberFormat,
         Button, TouchButtonEvent, Gesture, IconNames,
         NeoPixelMode, NeoPixelColors, PingUnit, Note, BeatFraction, Melodies,
         GamerBitPin, GamerBitEvent, Vibrator, Led, RockerType, ButtonType, JoystickBitPin,
@@ -1102,13 +1351,10 @@
         return { ok: false, error: this.lastError };
       }
 
-      // Execute top-level ("on start"), then spawn all registered basic.forever loops!
+      // Execute top-level ("on start"); basic.forever loops spawn immediately upon registration
       runner(...paramValues)
         .then(() => {
           if (!this.running || token !== this.runToken) return;
-          for (const fn of this.foreverHandlers) {
-            this._spawnForeverLoop(fn, token, api.__pause);
-          }
           if (this.patrolEventHandlers.length) {
             this._spawnPatrolPoller(token, api.__pause);
           }

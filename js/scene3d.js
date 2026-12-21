@@ -389,9 +389,10 @@
     }
 
     syncFromState(physics, mbState, showUltrasonicCone) {
-      // Pose
+      // Pose (with dynamic pitch/roll weight transfer in YXZ Euler order)
       this.group.position.set(physics.x, 0, physics.z);
-      this.group.rotation.y = physics.theta;
+      this.group.rotation.order = 'YXZ';
+      this.group.rotation.set(physics.pitch || 0, physics.theta, physics.roll || 0);
 
       // Wheel rotation (Local +X is Left; spinning wheel forward (+Z) rotates around +X positively!)
       this.wheelL.rotation.x = physics.wheelAngleL;

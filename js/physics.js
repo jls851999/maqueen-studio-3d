@@ -38,21 +38,23 @@
       // Calibrated Hardware Specs (DFRobot Maqueen Lite V4.2)
       this.params = {
         mass: 0.1275,           // kg (75.55g chassis + 9g micro:bit + 34.5g 3xAAA + 8.5g HC-SR04)
-        wheelDiameter: 0.042,   // 42 mm ABS + silicone tire
+        wheelDiameter: 0.042,   // 42 mm ABS + thin silicone tire
         trackWidth: 0.074,      // 74 mm center-to-center between drive wheels
         chassisLength: 0.085,   // 85 mm
         chassisWidth: 0.081,    // 81 mm
+        cogHeight: 0.028,       // 28 mm CoM height (micro:bit + 3xAAA on top)
+        wheelbase: 0.052,       // 52 mm drive axle to front steel ball caster
         irForwardOffset: 0.026, // 26 mm ahead of drive axle
         irHalfSpacing: 0.00725, // 14.5 mm center-to-center spacing
         irSpotRadius: 0.00175,  // 3.5 mm optical spot diameter
         ultrasonicOffset: 0.041,// 41 mm ahead of drive axle
         batteryVoltage: 4.5,    // V (3.5V - 5.0V)
         pwmDeadzone: 24,        // PWM below 24 stalls due to N20 static friction
-        motorTau: 0.065,        // s (rotor + 1:150 gearbox response time)
-        motorAsymmetry: 0.012,  // +1.2% realistic M1/M2 manufacturing spread
-        grip: 0.85,             // Tire-to-floor friction coefficient
-        lateralGripRatio: 0.84, // Lateral friction relative to longitudinal
-        rollingDrag: 0.045,     // Caster wheel + gearbox rolling resistance
+        motorTau: 0.075,        // s (rotor + 1:150 gearbox response time)
+        motorAsymmetry: 0.028,  // +2.8% realistic M1/M2 manufacturing spread
+        grip: 0.55,             // Tire-to-track-mat static friction coefficient (smooth glossy mat)
+        lateralGripRatio: 0.54, // Narrow tires slide noticeably in fast corners & sudden pivots
+        rollingDrag: 0.038,     // Caster wheel + gearbox rolling resistance
         arenaHalfSize: 0.98     // 2.0m x 2.0m arena (with 2cm margin)
       };
       Object.assign(this.params, options);
@@ -68,8 +70,8 @@
       const p = this.params;
       this.wheelRadius = p.wheelDiameter * 0.5;
       // Rotational inertia around vertical axis passing through axle midpoint
-      // Base rectangle + wheels + battery pack offset
-      this.Iz = (1 / 12) * p.mass * (p.chassisLength ** 2 + p.chassisWidth ** 2) * 1.18;
+      // Higher effective Iz due to front-rear weight distribution (battery pack + micro:bit + HC-SR04)
+      this.Iz = (1 / 12) * p.mass * (p.chassisLength ** 2 + p.chassisWidth ** 2) * 1.48;
     }
 
     setParam(key, value) {
@@ -100,12 +102,24 @@
       this.brakeLeft = true;
       this.brakeRight = true;
 
-      // Internal motor angular velocities (rad/s)
+      // Internal motor angular velocities (rad/s) & N20 gearbox backlash state (rad)
       this.wheelOmegaL = 0;
       this.wheelOmegaR = 0;
+      this.backlashL = 0; // -0.035 .. +0.035 rad (~2 deg 1:150 gearbox play)
+      this.backlashR = 0;
       // Visual wheel angles (rad)
       this.wheelAngleL = 0;
       this.wheelAngleR = 0;
+
+      // Dynamic battery sag & chassis weight transfer / suspension tilt
+      this.effectiveVoltage = this.params.batteryVoltage;
+      this.lastAFwd = 0;
+      this.lastALat = 0;
+      this.pitch = 0;
+      this.roll = 0;
+      this.pitchVel = 0;
+      this.rollVel = 0;
+      this.simTime = 0;
 
       // Sensor readings
       this.irLeft = 1;  // 0 = black line, 1 = white surface (verified maqueen.ts)
@@ -170,7 +184,8 @@
       const eff = Math.pow(u, 0.82);
 
       // Rated loaded speed ~122 RPM at 4.5V (~26.8 cm/s with 42mm wheel)
-      const voltageScale = Math.max(0.2, (p.batteryVoltage - 0.6) / (4.5 - 0.6));
+      const vEff = this.effectiveVoltage || p.batteryVoltage;
+      const voltageScale = Math.max(0.2, (vEff - 0.6) / (4.5 - 0.6));
       const maxRpmLoaded = 122 * voltageScale * asymFactor;
       const maxOmega = (maxRpmLoaded * 2 * Math.PI) / 60;
       return Math.sign(signedPwm) * eff * maxOmega;
@@ -349,6 +364,12 @@
     stepFixed(dt, obstacles) {
       const p = this.params;
       const g = 9.81;
+      this.simTime += dt;
+
+      // 0. Dynamic 3xAAA battery voltage sag under heavy motor current / reversal load
+      const loadRatio = (Math.abs(this.cmdLeft) + Math.abs(this.cmdRight)) / 510;
+      const targetVolt = Math.max(3.2, p.batteryVoltage - 0.34 * loadRatio * loadRatio);
+      this.effectiveVoltage += (targetVolt - this.effectiveVoltage) * (1 - Math.exp(-dt / 0.04));
 
       // 1. Target motor angular speeds with realistic left/right asymmetry
       const asymL = 1 - p.motorAsymmetry * 0.5;
@@ -357,13 +378,24 @@
       const targetOmegaR = this.pwmToTargetWheelOmega(this.cmdRight, asymR);
 
       // First-order motor+gearbox dynamics (faster decay when braking due to 1:150 gearbox drag)
-      const tauL = this.brakeLeft ? p.motorTau * 0.65 : p.motorTau;
-      const tauR = this.brakeRight ? p.motorTau * 0.65 : p.motorTau;
+      const tauL = this.brakeLeft ? p.motorTau * 0.72 : p.motorTau;
+      const tauR = this.brakeRight ? p.motorTau * 0.72 : p.motorTau;
       const alphaL = 1 - Math.exp(-dt / tauL);
       const alphaR = 1 - Math.exp(-dt / tauR);
 
       this.wheelOmegaL += (targetOmegaL - this.wheelOmegaL) * alphaL;
       this.wheelOmegaR += (targetOmegaR - this.wheelOmegaR) * alphaR;
+
+      // N20 1:150 plastic/brass gearbox backlash (~2 deg dead-play when reversing direction)
+      const MAX_BACKLASH = 0.035; // rad
+      this.backlashL = Math.max(-MAX_BACKLASH, Math.min(MAX_BACKLASH, this.backlashL + this.wheelOmegaL * dt));
+      this.backlashR = Math.max(-MAX_BACKLASH, Math.min(MAX_BACKLASH, this.backlashR + this.wheelOmegaR * dt));
+      const engagedL = (this.wheelOmegaL > 0 && this.backlashL >= MAX_BACKLASH * 0.92) ||
+                       (this.wheelOmegaL < 0 && this.backlashL <= -MAX_BACKLASH * 0.92) ||
+                       this.brakeLeft;
+      const engagedR = (this.wheelOmegaR > 0 && this.backlashR >= MAX_BACKLASH * 0.92) ||
+                       (this.wheelOmegaR < 0 && this.backlashR <= -MAX_BACKLASH * 0.92) ||
+                       this.brakeRight;
 
       // 2. Transform world velocity into robot local frame
       // Forward = (sin(theta), cos(theta)), Left = (cos(theta), -sin(theta))
@@ -372,55 +404,100 @@
       const vFwd = this.vx * s + this.vz * c;
       const vLeft = this.vx * c - this.vz * s;
 
-      // 3. Compute wheel contact patch slip velocities
+      // 3. Dynamic weight transfer (pitching onto front caster on braking, rolling in turns)
+      const totalWeight = p.mass * g;
+      const hCog = p.cogHeight || 0.028;
+      const wheelbase = p.wheelbase || 0.052;
+      // Longitudinal weight shift: braking (lastAFwd < 0) shifts load onto front ball caster, unloading drive wheels!
+      const longTransfer = Math.max(-0.26, Math.min(0.18, (this.lastAFwd * hCog) / (g * wheelbase)));
+      const rearAxleFraction = 0.65 + longTransfer; // nominal ~65% on drive wheels, ~35% on front caster
+      // Lateral weight shift in corners: turning left (+omega, +vFwd -> aLat > 0) loads outer (right) wheel
+      const aLatCentrip = this.omega * vFwd;
+      const latTransferN = Math.max(
+        -totalWeight * 0.22,
+        Math.min(totalWeight * 0.22, (p.mass * aLatCentrip * hCog) / p.trackWidth)
+      );
+      const normalL = Math.max(0.08 * totalWeight, totalWeight * rearAxleFraction * 0.5 - latTransferN);
+      const normalR = Math.max(0.08 * totalWeight, totalWeight * rearAxleFraction * 0.5 + latTransferN);
+
+      // 4. Compute wheel contact patch slip velocities
       const halfTrack = p.trackWidth * 0.5;
-      // Left wheel is at local x = +halfTrack -> velocity from yaw +omega is (-omega * halfTrack) along forward!
-      // Wait: check! If robot rotates LEFT (+omega), Left wheel moves BACKWARD relative to center, Right wheel moves FORWARD!
       const vGroundL = vFwd - this.omega * halfTrack;
       const vGroundR = vFwd + this.omega * halfTrack;
 
-      const vWheelL = this.wheelOmegaL * this.wheelRadius;
-      const vWheelR = this.wheelOmegaR * this.wheelRadius;
+      const vWheelL = engagedL ? this.wheelOmegaL * this.wheelRadius : vGroundL * 0.95;
+      const vWheelR = engagedR ? this.wheelOmegaR * this.wheelRadius : vGroundR * 0.95;
 
-      // Tire traction model (stiff viscous-slip capped by Coulomb friction mu * N)
-      // ~65% of robot weight rests on the two drive wheels (32.5% per wheel)
-      const normalForcePerWheel = p.mass * g * 0.34;
-      const maxTractionPerWheel = p.grip * normalForcePerWheel;
-      // Motor stall torque limit (N20 at 4.5V ~ 0.045 N·m -> ~2.1 N at wheel rim)
-      const maxMotorForce = 1.8 * (p.batteryVoltage / 4.5);
-      const fCap = Math.min(maxTractionPerWheel, maxMotorForce);
+      const slipL = vWheelL - vGroundL;
+      const slipR = vWheelR - vGroundR;
 
-      const slipGain = 14.5; // N / (m/s)
-      const rawFL = (vWheelL - vGroundL) * slipGain;
-      const rawFR = (vWheelR - vGroundR) * slipGain;
+      // Stribeck static -> kinetic friction drop: wheelspin/skid loses ~32% traction!
+      const stribeck = (absSlip) => 0.68 + 0.32 * Math.exp(-Math.pow(absSlip / 0.055, 1.6));
+      const muL = p.grip * stribeck(Math.abs(slipL));
+      const muR = p.grip * stribeck(Math.abs(slipR));
 
-      const fL = Math.max(-fCap, Math.min(fCap, rawFL));
-      const fR = Math.max(-fCap, Math.min(fCap, rawFR));
+      // Motor stall torque limit (N20 at 4.5V)
+      const maxMotorForce = 1.65 * (this.effectiveVoltage / 4.5);
+      const fCapL = Math.min(muL * normalL, maxMotorForce);
+      const fCapR = Math.min(muR * normalR, maxMotorForce);
+
+      const slipGain = 7.4; // N / (m/s) — realistic thin-rubber tire compliance
+      const fL = Math.max(-fCapL, Math.min(fCapL, slipL * slipGain));
+      const fR = Math.max(-fCapR, Math.min(fCapR, slipR * slipGain));
 
       // Rolling resistance (caster wheel + tire hysteresis)
-      const fRoll = -p.rollingDrag * p.mass * g * Math.tanh(vFwd * 25);
+      const fRoll = -p.rollingDrag * totalWeight * Math.tanh(vFwd * 25);
 
       // Net longitudinal force in robot frame
       const fFwd = fL + fR + fRoll;
 
-      // Lateral tire friction (prevents sideways motion, allows realistic drift in sharp fast turns!)
-      const maxLatForce = p.grip * p.lateralGripRatio * p.mass * g * 0.85;
-      const rawFLat = -vLeft * 18.0 * p.mass * 8.0; // Cornering stiffness
+      // 5. Combined-slip friction ellipse for lateral tire grip!
+      // When wheels are pushing/reversing hard (255 PWM turbo or violent pivot), lateral grip drops sharply -> real drift!
+      const utilL = fCapL > 1e-4 ? Math.abs(fL) / fCapL : 0;
+      const utilR = fCapR > 1e-4 ? Math.abs(fR) / fCapR : 0;
+      const avgUtil = Math.min(0.94, 0.5 * (utilL + utilR));
+      const latEllipseScale = Math.sqrt(Math.max(0.16, 1 - avgUtil * avgUtil));
+      const latStribeck = stribeck(Math.abs(vLeft) * 1.4);
+
+      const maxLatForce = p.grip * p.lateralGripRatio * (normalL + normalR) * latEllipseScale * latStribeck;
+      // Cornering stiffness (soft enough to let realistic lateral drift develop at high speed)
+      const rawFLat = -vLeft * 20.0 * p.mass;
       const fLeft = Math.max(-maxLatForce, Math.min(maxLatForce, rawFLat));
 
-      // Yaw torque around vertical axis (+ = left turn)
-      // Right wheel pushes forward at -halfTrack -> +torque; Left wheel at +halfTrack -> -torque
-      const torqueDrive = (fR - fL) * halfTrack;
-      // Caster wheel scrubbing + tire scrub yaw damping
-      const torqueDamp = -this.omega * 0.0018 - Math.tanh(this.omega * 10) * 0.0012;
-      const netTorque = torqueDrive + torqueDamp;
+      // 6. Subtle deterministic surface texture & front caster micro-perturbations (no laser-rail driving!)
+      const speedAbs = Math.hypot(vFwd, vLeft);
+      const floorRipple =
+        Math.sin(this.x * 37.0 + this.z * 23.0) * 0.55 +
+        Math.cos(this.x * 61.0 - this.z * 47.0) * 0.45;
+      // Speed-scaled yaw perturbation from floor seams & front steel ball caster chatter
+      const surfaceYawNoise = floorRipple * 0.0012 * Math.min(1.5, speedAbs / 0.14);
+      const surfaceLatNoise = Math.sin(this.x * 29.0 - this.z * 53.0) * 0.015 * Math.min(1.4, speedAbs / 0.16);
 
-      // 4. Integrate accelerations in body frame (including centripetal coupling!)
-      // dvFwd/dt = fFwd / m + omega * vLeft
-      // dvLeft/dt = fLeft / m - omega * vFwd
+      // Yaw torque around vertical axis (+ = left turn)
+      const torqueDrive = (fR - fL) * halfTrack;
+      // Low passive caster yaw damping so rotational momentum causes realistic overshoot & fishtailing
+      const torqueDamp = -this.omega * 0.00038 - Math.tanh(this.omega * 8) * 0.00032;
+      // Oversteer kick when lateral sliding with front caster ahead of drive axle
+      const casterAlignTorque = vLeft * Math.abs(vFwd) * 0.0095;
+      const netTorque = torqueDrive + torqueDamp + casterAlignTorque + surfaceYawNoise;
+
+      // 7. Integrate accelerations in body frame (including centripetal coupling!)
       const aFwd = fFwd / p.mass + this.omega * vLeft;
-      const aLeft = fLeft / p.mass - this.omega * vFwd;
+      const aLeft = (fLeft + surfaceLatNoise) / p.mass - this.omega * vFwd;
       const alphaYaw = netTorque / this.Iz;
+
+      this.lastAFwd = aFwd;
+      this.lastALat = aLatCentrip;
+
+      // Damped chassis visual pitch (squat/dive) & roll (corner lean)
+      const targetPitch = Math.max(-0.09, Math.min(0.09, -aFwd * 0.032));
+      const targetRoll = Math.max(-0.11, Math.min(0.11, aLatCentrip * 0.042));
+      const suspK = 140;
+      const suspC = 14;
+      this.pitchVel += ((targetPitch - this.pitch) * suspK - this.pitchVel * suspC) * dt;
+      this.rollVel += ((targetRoll - this.roll) * suspK - this.rollVel * suspC) * dt;
+      this.pitch += this.pitchVel * dt;
+      this.roll += this.rollVel * dt;
 
       const newVFwd = vFwd + aFwd * dt;
       const newVLeft = vLeft + aLeft * dt;
@@ -430,7 +507,7 @@
       const stoppedCmd = Math.abs(this.cmdLeft) < p.pwmDeadzone && Math.abs(this.cmdRight) < p.pwmDeadzone;
       let finalVFwd = newVFwd;
       let finalVLeft = newVLeft;
-      if (stoppedCmd && Math.abs(finalVFwd) < 0.003 && Math.abs(this.omega) < 0.02) {
+      if (stoppedCmd && Math.abs(finalVFwd) < 0.003 && Math.abs(finalVLeft) < 0.003 && Math.abs(this.omega) < 0.02) {
         finalVFwd = 0;
         finalVLeft = 0;
         this.omega = 0;
@@ -458,7 +535,7 @@
       this.wheelAngleL += this.wheelOmegaL * dt;
       this.wheelAngleR += this.wheelOmegaR * dt;
 
-      // 5. Rigid-body collisions with arena bounds & 3D obstacles
+      // 8. Rigid-body collisions with arena bounds & 3D obstacles
       this.resolveCollisions(obstacles);
     }
 

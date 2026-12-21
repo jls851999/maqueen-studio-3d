@@ -218,6 +218,9 @@
     selectBoard(boardId) {
       const b = this.getBoard(boardId);
       if (!b) return;
+      if (this.activeBoardId && this.activeBoardId !== boardId && this.ideView === 'code') {
+        this._commitDirectEditorText();
+      }
       this.activeBoardId = boardId;
       this.mcBridge.showOnlyBoard(boardId);
       this._renderBoardTabs();
@@ -354,7 +357,9 @@
 
     startSimulation() {
       // Save any edits in direct editor before starting
-      this._commitDirectEditorText();
+      if (this.ideView === 'code') {
+        this._commitDirectEditorText();
+      }
       this.simRunning = true;
       this.simPaused = false;
       this.scene3D.clearTrail();
@@ -597,6 +602,13 @@
       row.lastElementChild.textContent = msg;
       list.prepend(row);
       while (list.children.length > 100) list.removeChild(list.lastChild);
+      if (isErr) {
+        this.toast(`${srcName} : ${msg.replace(/^\[ERR\]\s*/, '')}`, 'error');
+        const active = this.getBoard(this.activeBoardId);
+        if (active && active.name === srcName) {
+          this._refreshDirectEditor();
+        }
+      }
     }
 
     toast(message, type = 'success') {
@@ -669,9 +681,17 @@
         }
       });
 
+      // Live-sync Direct Code Editor textarea to active board on every edit/paste
+      document.getElementById('code-textarea').addEventListener('input', () => {
+        this._commitDirectEditorText();
+      });
+
       // IDE View Switcher (MakeCode iframe vs Direct Code Editor)
       document.querySelectorAll('#ide-view-switch button').forEach(btn => {
         btn.addEventListener('click', () => {
+          if (this.ideView === 'code' && btn.dataset.view !== 'code') {
+            this._commitDirectEditorText();
+          }
           this.ideView = btn.dataset.view;
           document.querySelectorAll('#ide-view-switch button').forEach(b => b.classList.toggle('is-active', b === btn));
           const mcHost = document.getElementById('makecode-host');
@@ -876,7 +896,7 @@
       bindPhysSlider('sl-tau', 'val-tau', 'motorTau', v => v / 1000, v => `${v} ms`);
 
       document.getElementById('btn-reset-phys').addEventListener('click', () => {
-        const defaults = { 'sl-voltage': 4.5, 'sl-mass': 128, 'sl-grip': 0.85, 'sl-asym': 1.2, 'sl-deadzone': 24, 'sl-tau': 65 };
+        const defaults = { 'sl-voltage': 4.5, 'sl-mass': 128, 'sl-grip': 0.55, 'sl-asym': 2.8, 'sl-deadzone': 24, 'sl-tau': 75 };
         for (const [k, v] of Object.entries(defaults)) {
           const el = document.getElementById(k);
           el.value = v;
