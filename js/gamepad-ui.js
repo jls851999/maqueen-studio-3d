@@ -12,11 +12,8 @@
   'use strict';
 
   class GamepadConsoleUI {
-    constructor(containerEl, onStateChange) {
-      this.container = containerEl;
-      this.onStateChange = onStateChange;
-
-      this.state = {
+    static createEmptyState() {
+      return {
         joyX: 512,     // P1: 0 (left) .. 512 (center) .. 1023 (right)
         joyY: 512,     // P2: 0 (down) .. 512 (center) .. 1023 (up)
         btnZ: false,   // P8 (active low)
@@ -29,6 +26,17 @@
         vibrating: false,
         ledOn: false
       };
+    }
+
+    constructor(containerEl, onStateChange, callbacks = {}) {
+      this.container = containerEl;
+      this.onStateChange = onStateChange;
+      this.onAddGamepad = callbacks.onAddGamepad || null;
+      this.onSelectGamepad = callbacks.onSelectGamepad || null;
+
+      this.state = GamepadConsoleUI.createEmptyState();
+      this.activeBoardId = null;
+      this.gamepadBoards = []; // [{ id, name, state, runtime }]
 
       this.keyboardEnabled = true;
       this.keysDown = new Set();
@@ -48,14 +56,16 @@
           <div class="gp-header">
             <div class="gp-title-row">
               <span class="gp-badge">DFR0536 V4.0</span>
-              <span class="gp-title">Télécommande micro:bit #2</span>
+              <span class="gp-title" id="gp-title-text">Télécommande micro:bit #2</span>
+              <button type="button" class="btn-sm gp-add-btn" id="gp-add-btn" title="Ajouter une nouvelle télécommande micro:bit">+ Manette</button>
             </div>
+            <div class="gp-board-tabs" id="gp-board-tabs" style="display:none"></div>
             <div class="gp-hw-bar">
               <div class="gp-hw-status" id="gp-hw-status">Clavier actif (ZQSD / Flèches)</div>
               <button type="button" class="btn-sm gp-hw-btn" id="gp-hw-connect-btn" title="Connecter une manette Switch, PS5 ou Xbox (USB ou Bluetooth)">🎮 PS5 / Xbox / Switch</button>
             </div>
             <div class="gp-hw-help" id="gp-hw-help" style="display:none">
-              Branchez votre manette <strong>Switch, PS5 ou Xbox</strong> en USB ou Bluetooth, puis <strong>appuyez sur n'importe quel bouton</strong> pour l'activer (sans vibration).
+              Branchez votre manette <strong>Switch, PS5 ou Xbox</strong> en USB ou Bluetooth, puis <strong>appuyez sur n'importe quel bouton</strong> pour l'activer (sans vibration). Avec 2 manettes branchées, chacune pilote automatiquement sa télécommande !
             </div>
           </div>
 
@@ -131,6 +141,9 @@
       }
 
       this.shellEl = this.container.querySelector('#gp-shell');
+      this.titleEl = this.container.querySelector('#gp-title-text');
+      this.boardTabsEl = this.container.querySelector('#gp-board-tabs');
+      this.addBtnEl = this.container.querySelector('#gp-add-btn');
       this.wellEl = this.container.querySelector('#gp-joy-well');
       this.knobEl = this.container.querySelector('#gp-joy-knob');
       this.readoutEl = this.container.querySelector('#gp-joy-readout');
@@ -139,9 +152,70 @@
       this.hwConnectBtn = this.container.querySelector('#gp-hw-connect-btn');
       this.hwHelpEl = this.container.querySelector('#gp-hw-help');
       this.hwEnabled = true;
+
+      if (this.addBtnEl) {
+        this.addBtnEl.addEventListener('click', () => {
+          if (this.onAddGamepad) this.onAddGamepad();
+        });
+      }
     }
 
-    _setButtonState(code, isDown) {
+    setGamepadBoards(boards, activeId) {
+      this.gamepadBoards = boards || [];
+      if (!this.gamepadBoards.length) {
+        this.activeBoardId = null;
+        this.state = GamepadConsoleUI.createEmptyState();
+        if (this.titleEl) this.titleEl.textContent = 'Aucune télécommande';
+        if (this.boardTabsEl) this.boardTabsEl.style.display = 'none';
+        return;
+      }
+
+      const found = this.gamepadBoards.find(b => b.id === activeId) || this.gamepadBoards[0];
+      this.activeBoardId = found.id;
+      this.state = found.gamepadState;
+      if (this.titleEl) this.titleEl.textContent = found.name;
+
+      // Render selector tabs when there are 2+ gamepads
+      if (this.boardTabsEl) {
+        if (this.gamepadBoards.length > 1) {
+          this.boardTabsEl.style.display = 'flex';
+          this.boardTabsEl.innerHTML = '';
+          this.gamepadBoards.forEach((b, idx) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'gp-btab' + (b.id === this.activeBoardId ? ' is-active' : '');
+            btn.textContent = `🎮 ${b.name} (P${idx + 1})`;
+            btn.addEventListener('click', () => {
+              this.setGamepadBoards(this.gamepadBoards, b.id);
+              if (this.onSelectGamepad) this.onSelectGamepad(b.id);
+            });
+            this.boardTabsEl.appendChild(btn);
+          });
+        } else {
+          this.boardTabsEl.style.display = 'none';
+        }
+      }
+
+      // Refresh visual knob & buttons for the newly selected gamepad
+      this._syncVisualFromState(this.state);
+    }
+
+    _syncVisualFromState(st) {
+      if (!st) return;
+      const nx = (st.joyX - 512) / 511;
+      const ny = (st.joyY - 512) / 511;
+      const maxPx = 30;
+      if (this.knobEl) this.knobEl.style.transform = `translate(${(nx * maxPx).toFixed(1)}px, ${(-ny * maxPx).toFixed(1)}px)`;
+      if (this.readoutEl) this.readoutEl.textContent = `X:${st.joyX} Y:${st.joyY}`;
+      const map = { A: 'btnA', B: 'btnB', Z: 'btnZ', C: 'btnC', D: 'btnD', E: 'btnE', F: 'btnF' };
+      for (const [code, field] of Object.entries(map)) {
+        this.container.querySelectorAll(`[data-btn="${code}"]`).forEach(el => {
+          el.classList.toggle('is-pressed', !!st[field]);
+        });
+      }
+    }
+
+    _setButtonState(code, isDown, targetBoard = null) {
       const map = {
         A: { field: 'btnA', pin: 5 },
         B: { field: 'btnB', pin: 11 },
@@ -153,35 +227,42 @@
       };
       const entry = map[code];
       if (!entry) return;
-      const prev = this.state[entry.field];
+      const st = targetBoard ? targetBoard.gamepadState : this.state;
+      const boardId = targetBoard ? targetBoard.id : this.activeBoardId;
+      const prev = st[entry.field];
       if (prev === !!isDown) return;
-      this.state[entry.field] = !!isDown;
+      st[entry.field] = !!isDown;
 
-      // Update visual active classes for all matching buttons
-      this.container.querySelectorAll(`[data-btn="${code}"]`).forEach(el => {
-        el.classList.toggle('is-pressed', !!isDown);
-      });
+      // Update visual active classes if this is the currently displayed gamepad
+      if (!targetBoard || targetBoard.id === this.activeBoardId) {
+        this.container.querySelectorAll(`[data-btn="${code}"]`).forEach(el => {
+          el.classList.toggle('is-pressed', !!isDown);
+        });
+      }
 
       if (this.onStateChange) {
-        this.onStateChange({ type: 'button', code, pin: entry.pin, pressed: !!isDown, state: this.state });
+        this.onStateChange({ type: 'button', boardId, code, pin: entry.pin, pressed: !!isDown, state: st });
       }
     }
 
-    _setJoystickNorm(nx, ny) {
+    _setJoystickNorm(nx, ny, targetBoard = null) {
       // Clamp inside unit circle
       const mag = Math.hypot(nx, ny);
       if (mag > 1) {
         nx /= mag;
         ny /= mag;
       }
+      const st = targetBoard ? targetBoard.gamepadState : this.state;
       // X: 0 (left) .. 512 .. 1023 (right)
       // Y: 0 (down) .. 512 .. 1023 (up) — matches DFR0536 & Joystick:bit convention!
-      this.state.joyX = Math.round(512 + nx * 511);
-      this.state.joyY = Math.round(512 + ny * 511);
+      st.joyX = Math.round(512 + nx * 511);
+      st.joyY = Math.round(512 + ny * 511);
 
-      const maxPx = 30;
-      this.knobEl.style.transform = `translate(${(nx * maxPx).toFixed(1)}px, ${(-ny * maxPx).toFixed(1)}px)`;
-      this.readoutEl.textContent = `X:${this.state.joyX} Y:${this.state.joyY}`;
+      if (!targetBoard || targetBoard.id === this.activeBoardId) {
+        const maxPx = 30;
+        this.knobEl.style.transform = `translate(${(nx * maxPx).toFixed(1)}px, ${(-ny * maxPx).toFixed(1)}px)`;
+        this.readoutEl.textContent = `X:${st.joyX} Y:${st.joyY}`;
+      }
     }
 
     _bindInteractions() {
@@ -348,62 +429,63 @@
      * without any rumble/vibration, and updates 5x5 LED matrix from the linked micro:bit runtime.
      */
     update(mbState) {
-      // 1. Poll physical USB/Bluetooth Gamepad (Switch / PS5 / Xbox) — buttons + triggers + stick only, NO rumble
-      let hwActive = false;
+      // 1. Poll ALL connected physical USB/Bluetooth Gamepads (Switch / PS5 / Xbox) — NO rumble
+      // Controller #1 -> Gamepad board #1, Controller #2 -> Gamepad board #2, etc.
+      let hwActiveForDisplayed = false;
       if (this.hwEnabled && navigator.getGamepads) {
-        const pads = navigator.getGamepads();
-        const pad = pads && Array.from(pads).find(p => p && p.connected);
-        if (pad) {
-          hwActive = true;
-          if (this.hwGamepadName !== pad.id) {
-            this.hwGamepadName = pad.id;
-            const label = this._detectControllerLabel(pad.id);
-            this.hwStatusEl.textContent = `● ${label} connectée`;
+        const rawPads = navigator.getGamepads();
+        const connectedPads = rawPads ? Array.from(rawPads).filter(p => p && p.connected) : [];
+        if (connectedPads.length > 0) {
+          const summary = connectedPads.map(p => this._detectControllerLabel(p.id)).join(' + ');
+          if (this.hwGamepadName !== summary) {
+            this.hwGamepadName = summary;
+            this.hwStatusEl.textContent = `● ${summary}`;
             this.hwStatusEl.classList.add('is-connected');
             if (this.hwHelpEl) this.hwHelpEl.style.display = 'none';
             if (this.hwConnectBtn) {
-              this.hwConnectBtn.textContent = `✓ ${label}`;
+              this.hwConnectBtn.textContent = connectedPads.length > 1 ? `✓ ${connectedPads.length} manettes` : `✓ ${summary}`;
               this.hwConnectBtn.classList.add('btn-active');
             }
           }
 
-          if (!this.draggingStick) {
-            const deadzone = 0.09;
-            const shapeAxis = (v) => {
-              const av = Math.abs(v || 0);
-              if (av <= deadzone) return 0;
-              return Math.sign(v) * Math.min(1, (av - deadzone) / (1 - deadzone));
-            };
-            let ax = shapeAxis(pad.axes[0]);
-            let ay = shapeAxis(-(pad.axes[1] || 0));
+          const deadzone = 0.09;
+          const shapeAxis = (v) => {
+            const av = Math.abs(v || 0);
+            if (av <= deadzone) return 0;
+            return Math.sign(v) * Math.min(1, (av - deadzone) / (1 - deadzone));
+          };
 
-            // D-Pad fallback if left stick is centered
-            if (ax === 0 && ay === 0 && pad.buttons.length >= 16) {
-              if (pad.buttons[14]?.pressed) ax -= 1; // D-Pad Left
-              if (pad.buttons[15]?.pressed) ax += 1; // D-Pad Right
-              if (pad.buttons[12]?.pressed) ay += 1; // D-Pad Up
-              if (pad.buttons[13]?.pressed) ay -= 1; // D-Pad Down
+          const targets = this.gamepadBoards.length > 0 ? this.gamepadBoards : [null];
+          const count = Math.min(connectedPads.length, targets.length);
+          for (let k = 0; k < count; k++) {
+            const pad = connectedPads[k];
+            const targetBoard = targets[k];
+            const isDisplayed = !targetBoard || targetBoard.id === this.activeBoardId;
+            if (isDisplayed) hwActiveForDisplayed = true;
+
+            if (!isDisplayed || !this.draggingStick) {
+              let ax = shapeAxis(pad.axes[0]);
+              let ay = shapeAxis(-(pad.axes[1] || 0));
+              if (ax === 0 && ay === 0 && pad.buttons.length >= 16) {
+                if (pad.buttons[14]?.pressed) ax -= 1;
+                if (pad.buttons[15]?.pressed) ax += 1;
+                if (pad.buttons[12]?.pressed) ay += 1;
+                if (pad.buttons[13]?.pressed) ay -= 1;
+              }
+              this._setJoystickNorm(ax, ay, targetBoard);
             }
-            this._setJoystickNorm(ax, ay);
-          }
 
-          if (pad.buttons.length >= 6) {
-            // Exact physical diamond match (W3C Standard Gamepad: PS5 / Xbox / Switch Pro):
-            // Top (△/Y/X = btn 3) -> Red C (P13), Right (○/B/A = btn 1) -> Green D (P14),
-            // Bottom (✕/A/B = btn 0) -> Blue E (P15), Left (□/X/Y = btn 2) -> Yellow F (P16)
-            this._setButtonState('C', !!pad.buttons[3]?.pressed);
-            this._setButtonState('D', !!pad.buttons[1]?.pressed);
-            this._setButtonState('E', !!pad.buttons[0]?.pressed);
-            this._setButtonState('F', !!pad.buttons[2]?.pressed);
-
-            // Both shoulder bumpers (L1/R1, LB/RB, L/R) AND analog triggers (L2/R2, LT/RT, ZL/ZR)
-            const trigL = !!pad.buttons[4]?.pressed || !!pad.buttons[6]?.pressed || (pad.buttons[6]?.value > 0.25);
-            const trigR = !!pad.buttons[5]?.pressed || !!pad.buttons[7]?.pressed || (pad.buttons[7]?.value > 0.25);
-            this._setButtonState('A', trigL);
-            this._setButtonState('B', trigR);
-
-            // Left stick click (L3) -> Z (P8)
-            if (pad.buttons[10]) this._setButtonState('Z', !!pad.buttons[10].pressed);
+            if (pad.buttons.length >= 6) {
+              this._setButtonState('C', !!pad.buttons[3]?.pressed, targetBoard);
+              this._setButtonState('D', !!pad.buttons[1]?.pressed, targetBoard);
+              this._setButtonState('E', !!pad.buttons[0]?.pressed, targetBoard);
+              this._setButtonState('F', !!pad.buttons[2]?.pressed, targetBoard);
+              const trigL = !!pad.buttons[4]?.pressed || !!pad.buttons[6]?.pressed || (pad.buttons[6]?.value > 0.25);
+              const trigR = !!pad.buttons[5]?.pressed || !!pad.buttons[7]?.pressed || (pad.buttons[7]?.value > 0.25);
+              this._setButtonState('A', trigL, targetBoard);
+              this._setButtonState('B', trigR, targetBoard);
+              if (pad.buttons[10]) this._setButtonState('Z', !!pad.buttons[10].pressed, targetBoard);
+            }
           }
         } else if (this.hwGamepadName) {
           this.hwGamepadName = null;
@@ -417,8 +499,8 @@
         }
       }
 
-      // 2. Keyboard directional emulation (if not dragging with mouse and no HW gamepad active)
-      if (!this.draggingStick && !hwActive) {
+      // 2. Keyboard directional emulation (if not dragging with mouse and no HW gamepad active for displayed board)
+      if (!this.draggingStick && !hwActiveForDisplayed) {
         let kx = 0, ky = 0;
         if (this.keysDown.has('ArrowLeft') || this.keysDown.has('KeyA')) kx -= 1;
         if (this.keysDown.has('ArrowRight') || this.keysDown.has('KeyD')) kx += 1;

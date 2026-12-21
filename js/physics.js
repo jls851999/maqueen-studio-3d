@@ -209,7 +209,7 @@
       };
     }
 
-    updateSensors(trackSampler, obstacles) {
+    updateSensors(trackSampler, obstacles, otherRobots = null) {
       // 1. Line-tracking IR sensors (5-point kernel across 3.5mm spot for realistic edge transition)
       if (trackSampler) {
         const pos = this.getIRSensorWorldPositions();
@@ -253,6 +253,21 @@
         if (obstacles && obstacles.length) {
           for (let j = 0; j < obstacles.length; j++) {
             const d = this.raycastObstacle(origin.x, origin.z, dx, dz, obstacles[j]);
+            if (d !== null && d < bestDist) {
+              bestDist = d;
+              bestHit = { x: origin.x + dx * d, z: origin.z + dz * d };
+            }
+          }
+        }
+
+        // Check other robots in the arena (sumo / robot combat detection!)
+        if (otherRobots && otherRobots.length) {
+          for (let j = 0; j < otherRobots.length; j++) {
+            const rob = otherRobots[j];
+            if (!rob || rob === this) continue;
+            const d = this.raycastObstacle(origin.x, origin.z, dx, dz, {
+              type: 'cylinder', x: rob.x, z: rob.z, radius: 0.044
+            });
             if (d !== null && d < bestDist) {
               bestDist = d;
               bestHit = { x: origin.x + dx * d, z: origin.z + dz * d };
@@ -627,6 +642,124 @@
             }
             this.colliding = true;
           }
+        }
+      }
+    }
+
+    /**
+     * Resolve rigid-body collisions between all local robots and against remote networked robots.
+     * Includes mass-weighted separation, restitution impulse (push/bump), and glancing spin torque.
+     */
+    static resolveRobotCollisions(localRobots, remoteRobots = []) {
+      const R = 0.044;
+      const minDist = R * 2;
+      const minDistSq = minDist * minDist;
+      const restitution = 0.34;
+
+      // 1. Local <-> Local robot pairs
+      for (let i = 0; i < localRobots.length; i++) {
+        const a = localRobots[i];
+        for (let j = i + 1; j < localRobots.length; j++) {
+          const b = localRobots[j];
+          let dx = b.x - a.x;
+          let dz = b.z - a.z;
+          let distSq = dx * dx + dz * dz;
+          if (distSq >= minDistSq) continue;
+
+          if (distSq < 1e-10) {
+            dx = 0.001;
+            dz = 0;
+            distSq = 1e-6;
+          }
+          const dist = Math.sqrt(distSq);
+          const nx = dx / dist;
+          const nz = dz / dist;
+          const pen = minDist - dist;
+
+          const invMA = 1 / Math.max(0.05, a.params.mass);
+          const invMB = 1 / Math.max(0.05, b.params.mass);
+          const invSum = invMA + invMB;
+
+          // Separate overlap proportionally to inverse mass
+          a.x -= nx * pen * (invMA / invSum);
+          a.z -= nz * pen * (invMA / invSum);
+          b.x += nx * pen * (invMB / invSum);
+          b.z += nz * pen * (invMB / invSum);
+
+          // Relative velocity along normal
+          const rvx = b.vx - a.vx;
+          const rvz = b.vz - a.vz;
+          const vn = rvx * nx + rvz * nz;
+
+          if (vn < 0) {
+            const jImp = -(1 + restitution) * vn / invSum;
+            a.vx -= jImp * invMA * nx;
+            a.vz -= jImp * invMA * nz;
+            b.vx += jImp * invMB * nx;
+            b.vz += jImp * invMB * nz;
+
+            // Glancing spin torque when hit off-center relative to heading
+            const tx = -nz;
+            const tz = nx;
+            const vt = rvx * tx + rvz * tz;
+            const spinKick = Math.max(-4.5, Math.min(4.5, vt * 12.0));
+            a.omega -= spinKick * (invMA / invSum);
+            b.omega += spinKick * (invMB / invSum);
+          }
+
+          // Clamp to arena walls
+          const limA = a.params.arenaHalfSize - R;
+          const limB = b.params.arenaHalfSize - R;
+          a.x = Math.max(-limA, Math.min(limA, a.x));
+          a.z = Math.max(-limA, Math.min(limA, a.z));
+          b.x = Math.max(-limB, Math.min(limB, b.x));
+          b.z = Math.max(-limB, Math.min(limB, b.z));
+
+          a.colliding = true;
+          b.colliding = true;
+        }
+      }
+
+      // 2. Local <-> Remote (multiplayer) robots
+      if (!remoteRobots || !remoteRobots.length) return;
+      for (let i = 0; i < localRobots.length; i++) {
+        const a = localRobots[i];
+        const invMA = 1 / Math.max(0.05, a.params.mass);
+        for (let j = 0; j < remoteRobots.length; j++) {
+          const r = remoteRobots[j];
+          let dx = r.x - a.x;
+          let dz = r.z - a.z;
+          let distSq = dx * dx + dz * dz;
+          if (distSq >= minDistSq) continue;
+
+          if (distSq < 1e-10) { dx = 0.001; dz = 0; distSq = 1e-6; }
+          const dist = Math.sqrt(distSq);
+          const nx = dx / dist;
+          const nz = dz / dist;
+          const pen = minDist - dist;
+
+          const invMR = 1 / Math.max(0.05, r.mass || 0.1275);
+          const invSum = invMA + invMR;
+
+          // Push local robot back out of remote robot
+          a.x -= nx * pen * 0.75;
+          a.z -= nz * pen * 0.75;
+
+          const rvx = (r.vx || 0) - a.vx;
+          const rvz = (r.vz || 0) - a.vz;
+          const vn = rvx * nx + rvz * nz;
+          if (vn < 0) {
+            const jImp = -(1 + restitution) * vn / invSum;
+            a.vx -= jImp * invMA * nx;
+            a.vz -= jImp * invMA * nz;
+            const vt = rvx * (-nz) + rvz * nx;
+            a.omega -= Math.max(-4.5, Math.min(4.5, vt * 12.0)) * (invMA / invSum);
+          }
+
+          const limA = a.params.arenaHalfSize - R;
+          a.x = Math.max(-limA, Math.min(limA, a.x));
+          a.z = Math.max(-limA, Math.min(limA, a.z));
+          a.colliding = true;
         }
       }
     }

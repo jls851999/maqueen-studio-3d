@@ -134,10 +134,18 @@
     }
 
     _initComponents() {
-      // 1. Gamepad Console UI
+      // 1. Gamepad Console UI (supports multiple independent gamepads)
+      this.activeGamepadId = null;
       this.gamepadUI = new global.GamepadConsoleUI(
         document.getElementById('gamepad-mount'),
-        (ev) => this._onGamepadEvent(ev)
+        (ev) => this._onGamepadEvent(ev),
+        {
+          onAddGamepad: () => this.addNewGamepadQuick(),
+          onSelectGamepad: (id) => {
+            this.activeGamepadId = id;
+            this.selectBoard(id);
+          }
+        }
       );
 
       // 2. Three.js 3D Scene
@@ -210,6 +218,24 @@
         if (this.scene3D) this.scene3D.syncObstacles();
         this.scheduleAutosave();
       };
+
+      // 6. Local & LAN Multiplayer Arena (BroadcastChannel multi-tab + WebRTC P2P LAN)
+      if (global.MultiplayerArena) {
+        this.multiplayer = new global.MultiplayerArena({
+          onRemoteRadio: (msg) => {
+            this.radioBus.injectExternalPacket(msg.fromName, msg.group, msg.power, msg.packet);
+          },
+          onRemoteRobotRemoved: (remoteKey) => {
+            if (this.scene3D) this.scene3D.removeRobot(remoteKey);
+          },
+          onStatusChange: (st) => this._updateMultiplayerUI(st)
+        });
+        this.radioBus.onExternalBroadcast = (sender, packet) => {
+          this.multiplayer.broadcastRadioPacket(sender, packet);
+        };
+        // Auto-join default local browser room so 2 tabs immediately see each other
+        this.multiplayer.joinRoom('ARENE-1');
+      }
     }
 
     _initDefaultBoards() {
@@ -242,8 +268,37 @@
       return this.boards.find(b => b.role === 'robot') || null;
     }
 
+    getGamepadBoards() {
+      return this.boards.filter(b => b.role === 'gamepad');
+    }
+
     getGamepadBoard() {
-      return this.boards.find(b => b.role === 'gamepad') || null;
+      const gps = this.getGamepadBoards();
+      if (!gps.length) return null;
+      return gps.find(b => b.id === this.activeGamepadId) || gps[0];
+    }
+
+    _syncGamepadUI() {
+      const gps = this.getGamepadBoards();
+      if (!gps.length) {
+        this.activeGamepadId = null;
+      } else if (!gps.some(b => b.id === this.activeGamepadId)) {
+        this.activeGamepadId = gps[0].id;
+      }
+      this.gamepadUI.setGamepadBoards(gps, this.activeGamepadId);
+    }
+
+    addNewGamepadQuick() {
+      const gpCount = this.getGamepadBoards().length + 1;
+      const groupNum = gpCount;
+      const name = `Gamepad #${gpCount + 1}`;
+      const codeTs = `// ${name} — Groupe Radio ${groupNum}\nradio.setGroup(${groupNum})\nbasic.showNumber(${groupNum})\n\nbasic.forever(function () {\n    let y = Math.round(Math.map(pins.analogReadPin(AnalogReadWritePin.P2), 0, 1023, -255, 255))\n    let x = Math.round(Math.map(pins.analogReadPin(AnalogReadWritePin.P1), 0, 1023, -150, 150))\n    if (Math.abs(y) < 35) y = 0\n    if (Math.abs(x) < 35) x = 0\n    radio.sendValue("Y", y)\n    radio.sendValue("X", x)\n    basic.pause(35)\n})\n`;
+      const nb = this.addBoard({ name, role: 'gamepad', codeTs, codePy: '' });
+      this.activeGamepadId = nb.id;
+      this._syncGamepadUI();
+      this.selectBoard(nb.id);
+      this.scheduleAutosave();
+      this.toast(`Télécommande ajoutée : ${nb.name} (Groupe ${groupNum})`, 'success');
     }
 
     addBoard({ id, name, role, codeTs, codePy }) {
@@ -253,11 +308,14 @@
 
       let physics = null;
       if (role === 'robot') {
+        const robotCount = this.boards.filter(b => b.role === 'robot').length;
         physics = new global.MaqueenPhysics();
         const sp = this.trackSurface.spawnPose;
-        const offset = idx > 0 ? idx * 0.14 : 0;
+        const offset = robotCount * 0.14;
         physics.reset(sp.x, sp.z - offset, sp.theta);
       }
+
+      const gamepadState = role === 'gamepad' ? global.GamepadConsoleUI.createEmptyState() : null;
 
       const runtime = new global.MicrobitRuntime(
         {
@@ -265,7 +323,7 @@
           name,
           role,
           physics,
-          gamepadState: role === 'gamepad' ? this.gamepadUI.state : null
+          gamepadState
         },
         this.radioBus,
         (srcId, srcName, msg) => this._appendSerialLog(srcName, msg)
@@ -277,6 +335,7 @@
         role,
         accentColor,
         physics,
+        gamepadState,
         runtime,
         codeTs: codeTs || `// ${name}\nbasic.showIcon(IconNames.Heart)\n`,
         codePy: codePy || `# ${name}\nbasic.show_icon(IconNames.Heart)\n`,
@@ -298,6 +357,10 @@
       if (physics) {
         this.scene3D.ensureRobot(boardId, accentColor);
       }
+      if (role === 'gamepad') {
+        if (!this.activeGamepadId) this.activeGamepadId = boardId;
+        this._syncGamepadUI();
+      }
 
       this._renderBoardTabs();
       return board;
@@ -317,7 +380,9 @@
       if (this.activeBoardId === boardId) {
         this.selectBoard(this.boards[0].id);
       }
+      this._syncGamepadUI();
       this._renderBoardTabs();
+      this.scheduleAutosave();
     }
 
     selectBoard(boardId) {
@@ -328,6 +393,10 @@
       }
       this.activeBoardId = boardId;
       this.mcBridge.showOnlyBoard(boardId);
+      if (b.role === 'gamepad') {
+        this.activeGamepadId = b.id;
+        this._syncGamepadUI();
+      }
       this._renderBoardTabs();
       this._refreshDirectEditor();
       this._updateMcStatusBanner();
@@ -562,13 +631,28 @@
     }
 
     _onGamepadEvent(ev) {
-      const gpBoard = this.getGamepadBoard();
+      const gpBoard = (ev.boardId && this.getBoard(ev.boardId)) || this.getGamepadBoard();
       if (!gpBoard) return;
       if (ev.type === 'button') {
         if (ev.code === 'A' || ev.code === 'B') {
           gpBoard.runtime.setButton(ev.code, ev.pressed);
         }
         gpBoard.runtime.notifyGamepadPinEvent(ev.pin, ev.pressed);
+      }
+    }
+
+    _updateMultiplayerUI(st) {
+      const badge = document.getElementById('mp-peer-badge');
+      const statusEl = document.getElementById('mp-status-text');
+      if (badge) badge.textContent = `(${st.peerCount})`;
+      if (statusEl) {
+        const parts = [];
+        if (st.connected) parts.push(`Salon ${st.room} actif`);
+        else parts.push('Salon local déconnecté');
+        if (st.lanConnected) parts.push('LAN P2P connecté');
+        parts.push(`${st.peerCount} autre(s) joueur(s)`);
+        if (st.remoteRobotCount) parts.push(`${st.remoteRobotCount} robot(s) distant(s)`);
+        statusEl.textContent = parts.join(' · ');
       }
     }
 
@@ -1307,6 +1391,70 @@
         this.toast(`Carte ajoutée : ${nb.name}`, 'info');
       });
 
+      // Multiplayer / LAN Arena Controls
+      if (this.multiplayer) {
+        const roomIn = document.getElementById('mp-room-input');
+        const lanIn = document.getElementById('mp-lan-code');
+        document.getElementById('btn-mp-join').addEventListener('click', () => {
+          const room = (roomIn.value || 'ARENE-1').trim().toUpperCase();
+          roomIn.value = room;
+          this.multiplayer.joinRoom(room);
+          this.toast(`Connecté au salon local : ${room}`, 'success');
+        });
+        document.getElementById('btn-mp-leave').addEventListener('click', () => {
+          this.multiplayer.leaveRoom();
+          this.toast('Salon multijoueur quitté', 'info');
+        });
+        document.getElementById('btn-lan-host').addEventListener('click', async () => {
+          try {
+            this.toast('Création du code LAN P2P…', 'info');
+            const code = await this.multiplayer.createLanOffer();
+            lanIn.value = code;
+            lanIn.select();
+            if (navigator.clipboard) navigator.clipboard.writeText(code).catch(() => {});
+            this.toast('Code LAN créé et copié ! Envoyez-le à votre ami (étape 2).', 'success');
+          } catch (err) {
+            this.toast('Erreur création LAN : ' + err.message, 'error');
+          }
+        });
+        document.getElementById('btn-lan-join').addEventListener('click', async () => {
+          const offer = lanIn.value.trim();
+          if (!offer) {
+            this.toast('Collez d\'abord le code d\'invitation LAN de l\'hôte.', 'error');
+            return;
+          }
+          try {
+            this.toast('Connexion LAN P2P…', 'info');
+            const answer = await this.multiplayer.acceptLanOffer(offer);
+            lanIn.value = answer;
+            lanIn.select();
+            if (navigator.clipboard) navigator.clipboard.writeText(answer).catch(() => {});
+            this.toast('Code réponse généré et copié ! Renvoyez-le à l\'hôte (étape 3).', 'success');
+          } catch (err) {
+            this.toast('Code LAN invalide : ' + err.message, 'error');
+          }
+        });
+        document.getElementById('btn-lan-accept').addEventListener('click', async () => {
+          const ans = lanIn.value.trim();
+          if (!ans) {
+            this.toast('Collez le code réponse de l\'invité.', 'error');
+            return;
+          }
+          try {
+            await this.multiplayer.acceptLanAnswer(ans);
+            this.toast('Connexion LAN P2P établie ! Combat de robots prêt !', 'success');
+          } catch (err) {
+            this.toast('Erreur validation LAN : ' + err.message, 'error');
+          }
+        });
+        document.getElementById('btn-lan-copy').addEventListener('click', () => {
+          if (!lanIn.value) return;
+          lanIn.select();
+          if (navigator.clipboard) navigator.clipboard.writeText(lanIn.value).catch(() => {});
+          this.toast('Code LAN copié !', 'info');
+        });
+      }
+
       // Resizable Splitters
       this._initSplitters();
     }
@@ -1480,20 +1628,41 @@
       this.gamepadUI.update(gpBoard ? gpBoard.runtime.state : null);
 
       // 2. Step Physics for all robot boards (when running & unpaused)
-      const robotRenderList = [];
-      for (const b of this.boards) {
-        if (!b.physics) continue;
+      const localRobotBoards = this.boards.filter(b => !!b.physics);
+      const localPhysicsList = localRobotBoards.map(b => b.physics);
+      const remotePhysicsList = this.multiplayer ? this.multiplayer.getRemotePhysicsList() : [];
+      const allRobotsForSensors = localPhysicsList.concat(remotePhysicsList);
+
+      for (const b of localRobotBoards) {
         if (this.simRunning && !this.simPaused) {
           b.physics.step(dt, this.trackSurface, this.trackSurface.obstacles);
-        } else {
-          b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
         }
+      }
+
+      // 2b. Resolve rigid-body Robot <-> Robot collisions (local vs local + local vs remote multiplayer!)
+      if (this.simRunning && !this.simPaused && (localPhysicsList.length > 1 || remotePhysicsList.length > 0)) {
+        global.MaqueenPhysics.resolveRobotCollisions(localPhysicsList, remotePhysicsList);
+      }
+
+      // 2c. Update sensors (including HC-SR04 ultrasonic detection of opponent robots!)
+      const robotRenderList = [];
+      for (const b of localRobotBoards) {
+        b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles, allRobotsForSensors);
         robotRenderList.push({
           id: b.id,
           accentColor: b.accentColor,
           physics: b.physics,
           mbState: b.runtime.state
         });
+      }
+
+      // 2d. Broadcast local robots to other tabs / LAN peers and merge remote robots into 3D scene
+      if (this.multiplayer) {
+        this.multiplayer.broadcastLocalRobots(localRobotBoards);
+        const remoteList = this.multiplayer.getRemoteRenderList();
+        for (const r of remoteList) {
+          robotRenderList.push(r);
+        }
       }
 
       // 3. Render 3D scene + update trail + telemetry

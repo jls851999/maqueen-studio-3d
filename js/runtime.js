@@ -93,6 +93,7 @@
       this.packetLog = [];
       this.maxLog = 120;
       this.onPacketCallback = null;
+      this.onExternalBroadcast = null;
     }
 
     register(runtime) {
@@ -123,6 +124,37 @@
         if (board.radioGroup === sender.radioGroup) {
           entry.deliveredTo.push(board.name);
           board._receiveRadioPacket(packet, sender.radioPower);
+        }
+      }
+
+      if (this.onExternalBroadcast) {
+        this.onExternalBroadcast(sender, packet);
+      }
+
+      this.packetLog.push(entry);
+      if (this.packetLog.length > this.maxLog) this.packetLog.shift();
+      if (this.onPacketCallback) this.onPacketCallback(entry);
+    }
+
+    injectExternalPacket(fromName, group, power, packet) {
+      const entry = {
+        time: new Date().toLocaleTimeString('fr-FR', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) +
+          '.' + String(Date.now() % 1000).padStart(3, '0'),
+        fromId: 'remote',
+        fromName: `🌐 ${fromName || 'Distant'}`,
+        group,
+        power: power || 7,
+        kind: packet.kind,
+        name: packet.name || '',
+        value: packet.value,
+        deliveredTo: []
+      };
+
+      for (const board of this.boards) {
+        if (!board.running) continue;
+        if (board.radioGroup === group) {
+          entry.deliveredTo.push(board.name);
+          board._receiveRadioPacket(packet, power || 7);
         }
       }
 

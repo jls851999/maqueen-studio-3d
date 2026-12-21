@@ -64,7 +64,7 @@
   </script>
 
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310b981'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='14' fill='%23052e1e'%3EMQ%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="css/studio.css?v=20261221b" />
+  <link rel="stylesheet" href="css/studio.css?v=20261221c" />
 </head>
 <body>
   <noscript>
@@ -265,6 +265,7 @@
               <button type="button" class="drawer-tab" data-tab="radio">Moniteur Radio <span id="radio-count-badge">(0)</span></button>
               <button type="button" class="drawer-tab" data-tab="serial">Console Série USB</button>
               <button type="button" class="drawer-tab" data-tab="physics">Paramètres Physiques</button>
+              <button type="button" class="drawer-tab" data-tab="multiplayer">⚔️ Multijoueur / LAN <span id="mp-peer-badge">(0)</span></button>
             </div>
             <div class="topbar-group">
               <span id="fps-badge" style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">60 FPS · 240 Hz</span>
@@ -361,6 +362,35 @@
                 <button type="button" id="btn-reset-phys" class="btn-sm">↺ Calibrage d'usine Maqueen V4.2</button>
               </div>
             </div>
+
+            <!-- Multiplayer / Local Network Arena Tab -->
+            <div class="drawer-panel" id="panel-multiplayer">
+              <div class="mp-grid">
+                <div class="mp-card">
+                  <div class="mp-card-title">🌐 Salon Local (Même navigateur / Onglets)</div>
+                  <div class="mp-row">
+                    <input id="mp-room-input" type="text" value="ARENE-1" placeholder="Nom du salon (ex: ARENE-1)" style="width:125px" />
+                    <button type="button" id="btn-mp-join" class="btn-sm btn-primary">Rejoindre</button>
+                    <button type="button" id="btn-mp-leave" class="btn-sm">Quitter</button>
+                  </div>
+                  <div class="mp-status" id="mp-status-text">Salon ARENE-1 actif · 0 autre joueur</div>
+                  <div class="mp-hint">Ouvrez 2 onglets dans ce salon : Joueur 1 en <strong>Groupe 1</strong>, Joueur 2 en <strong>Groupe 2</strong> → vos robots apparaissent dans la même arène et se percutent !</div>
+                </div>
+
+                <div class="mp-card">
+                  <div class="mp-card-title">📡 Réseau Local Wi-Fi (2 PC / WebRTC P2P sans serveur)</div>
+                  <div class="mp-row">
+                    <button type="button" id="btn-lan-host" class="btn-sm">1. Créer code LAN (Hôte)</button>
+                    <button type="button" id="btn-lan-join" class="btn-sm">2. Rejoindre (Invité)</button>
+                    <button type="button" id="btn-lan-accept" class="btn-sm">3. Valider réponse</button>
+                  </div>
+                  <div class="mp-row" style="margin-top:5px">
+                    <input id="mp-lan-code" type="text" placeholder="Collez ou copiez le code d'invitation LAN ici…" style="flex:1;min-width:140px;font-family:var(--font-mono);font-size:10.5px" />
+                    <button type="button" id="btn-lan-copy" class="btn-sm" title="Copier le code LAN">📋 Copier</button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
       </section>
@@ -412,15 +442,16 @@
   <script src="vendor/lzma_worker-min.js"></script>
 
   <!-- Simulator Modules -->
-  <script src="js/audio.js?v=20261221b"></script>
-  <script src="js/hex-codec.js?v=20261221b"></script>
-  <script src="js/physics.js?v=20261221b"></script>
-  <script src="js/track-editor.js?v=20261221b"></script>
-  <script src="js/scene3d.js?v=20261221b"></script>
-  <script src="js/runtime.js?v=20261221b"></script>
-  <script src="js/makecode-bridge.js?v=20261221b"></script>
-  <script src="js/gamepad-ui.js?v=20261221b"></script>
-  <script src="js/presets.js?v=20261221b"></script>
-  <script src="js/app.js?v=20261221b"></script>
+  <script src="js/audio.js?v=20261221c"></script>
+  <script src="js/hex-codec.js?v=20261221c"></script>
+  <script src="js/physics.js?v=20261221c"></script>
+  <script src="js/track-editor.js?v=20261221c"></script>
+  <script src="js/scene3d.js?v=20261221c"></script>
+  <script src="js/runtime.js?v=20261221c"></script>
+  <script src="js/makecode-bridge.js?v=20261221c"></script>
+  <script src="js/gamepad-ui.js?v=20261221c"></script>
+  <script src="js/multiplayer.js?v=20261221c"></script>
+  <script src="js/presets.js?v=20261221c"></script>
+  <script src="js/app.js?v=20261221c"></script>
 </body>
 </html>
