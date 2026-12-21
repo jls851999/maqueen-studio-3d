@@ -170,6 +170,10 @@
         onProjectUpdated: (boardId, files) => {
           const b = this.getBoard(boardId);
           if (!b) return;
+          if (b.directDirty) {
+            // Do not overwrite newer Code Direct edits with a stale MakeCode iframe snapshot!
+            return;
+          }
           b.files = files;
           b.lastSyncedAt = new Date().toLocaleTimeString('fr-FR', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
           let changed = false;
@@ -265,6 +269,8 @@
     }
 
     getPrimaryRobotBoard() {
+      const active = this.getBoard(this.activeBoardId);
+      if (active && active.physics) return active;
       return this.boards.find(b => b.role === 'robot') || null;
     }
 
@@ -388,8 +394,15 @@
     selectBoard(boardId) {
       const b = this.getBoard(boardId);
       if (!b) return;
-      if (this.activeBoardId && this.activeBoardId !== boardId && this.ideView === 'code') {
-        this._commitDirectEditorText();
+      if (this.activeBoardId && this.activeBoardId !== boardId) {
+        if (this.ideView === 'code') {
+          this._commitDirectEditorText();
+        } else {
+          const prev = this.getBoard(this.activeBoardId);
+          if (prev && prev.mcReady && !prev.directDirty) {
+            this.mcBridge.requestSave(prev.id);
+          }
+        }
       }
       this.activeBoardId = boardId;
       this.mcBridge.showOnlyBoard(boardId);
@@ -532,21 +545,24 @@
     }
 
     async startSimulation() {
-      // Save any edits in direct editor or flush latest code from MakeCode iframes before starting
+      // Save any edits in direct editor or flush latest code from MakeCode iframes (skipping boards edited in Code Direct)
       if (this.ideView === 'code') {
         this._commitDirectEditorText();
-      } else {
-        await Promise.all(
-          this.boards.map(b => b.mcReady ? this.mcBridge.requestSaveAsync(b.id, 450) : Promise.resolve(false))
-        );
       }
+      await Promise.all(
+        this.boards.map(b => (b.mcReady && !b.directDirty) ? this.mcBridge.requestSaveAsync(b.id, 450) : Promise.resolve(false))
+      );
       this.simRunning = true;
       this.simPaused = false;
       this.scene3D.clearTrail();
 
+      const localPhysics = this.boards.filter(b => !!b.physics).map(b => b.physics);
+      const remotePhysics = this.multiplayer ? this.multiplayer.getRemotePhysicsList() : [];
+      const allRobots = localPhysics.concat(remotePhysics);
+
       for (const b of this.boards) {
         if (b.physics) {
-          b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
+          b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles, allRobots);
         }
         this._restartBoardRuntime(b);
       }
@@ -626,8 +642,17 @@
       const b = this.getBoard(this.activeBoardId);
       if (!b) return;
       const ta = document.getElementById('code-textarea');
-      if (b.lang === 'py') b.codePy = ta.value;
-      else b.codeTs = ta.value;
+      if (b.lang === 'py') {
+        if (ta.value !== b.codePy) {
+          b.codePy = ta.value;
+          b.directDirty = true;
+        }
+      } else {
+        if (ta.value !== b.codeTs) {
+          b.codeTs = ta.value;
+          b.directDirty = true;
+        }
+      }
     }
 
     _onGamepadEvent(ev) {
@@ -831,7 +856,7 @@
         this._commitDirectEditorText();
       } else {
         await Promise.all(
-          this.boards.map(b => b.mcReady ? this.mcBridge.requestSaveAsync(b.id, 450) : Promise.resolve(false))
+          this.boards.map(b => (b.mcReady && !b.directDirty) ? this.mcBridge.requestSaveAsync(b.id, 450) : Promise.resolve(false))
         );
       }
       const proj = this.serializeProject();
@@ -1134,7 +1159,10 @@
           const codeWrap = document.getElementById('code-editor-wrap');
           if (this.ideView === 'code') {
             if (prevView === 'makecode' && this.activeBoardId) {
-              await this.mcBridge.requestSaveAsync(this.activeBoardId, 350);
+              const active = this.getBoard(this.activeBoardId);
+              if (active && !active.directDirty) {
+                await this.mcBridge.requestSaveAsync(this.activeBoardId, 350);
+              }
             }
             mcHost.style.display = 'none';
             codeWrap.classList.add('is-visible');
@@ -1142,6 +1170,13 @@
           } else {
             codeWrap.classList.remove('is-visible');
             mcHost.style.display = 'block';
+            // Push any board edited in Code Direct into its MakeCode iframe so it stays in sync
+            for (const b of this.boards) {
+              if (b.directDirty) {
+                this.mcBridge.importCode(b.id, b.name, b.role, b.codeTs, b.codePy);
+                b.directDirty = false;
+              }
+            }
           }
         });
       });
@@ -1171,6 +1206,8 @@
       });
       document.getElementById('btn-sync-mc').addEventListener('click', async () => {
         if (!this.activeBoardId) return;
+        const b = this.getBoard(this.activeBoardId);
+        if (b) b.directDirty = false;
         const ok = await this.mcBridge.requestSaveAsync(this.activeBoardId, 800);
         if (ok) {
           this._refreshDirectEditor();
@@ -1184,6 +1221,7 @@
         const b = this.getBoard(this.activeBoardId);
         if (!b) return;
         this._commitDirectEditorText();
+        b.directDirty = false;
         this.mcBridge.importCode(b.id, b.name, b.role, b.codeTs, b.codePy);
         this.toast('Code envoyé vers Microsoft MakeCode !', 'info');
       });

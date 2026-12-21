@@ -845,7 +845,7 @@
           return;
         }
         const now = performance.now();
-        if (now - lastYieldTime > 8) {
+        if (now - lastYieldTime > 4) {
           lastYieldTime = now;
           await new Promise(r => setTimeout(r, 0));
           checkAlive();

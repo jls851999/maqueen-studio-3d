@@ -86,7 +86,10 @@
 
     showOnlyBoard(boardId) {
       for (const [id, entry] of this.instances.entries()) {
-        entry.iframe.style.display = id === boardId ? 'block' : 'none';
+        const active = id === boardId;
+        entry.iframe.style.visibility = active ? 'visible' : 'hidden';
+        entry.iframe.style.pointerEvents = active ? 'auto' : 'none';
+        entry.iframe.style.zIndex = active ? '2' : '0';
       }
     }
 
@@ -118,9 +121,14 @@
 
       if (entry.ready) {
         entry.pendingImport = false;
+        const reqId = 'imp_' + Math.random().toString(36).slice(2);
+        entry.importing = true;
+        entry.importReqId = reqId;
+        clearTimeout(entry._importTimer);
+        entry._importTimer = setTimeout(() => { entry.importing = false; }, 2500);
         this._post(boardId, {
           type: 'pxteditor',
-          id: 'imp_' + Math.random().toString(36).slice(2),
+          id: reqId,
           action: 'importproject',
           project: entry.project,
           response: true
@@ -128,6 +136,7 @@
       } else if (entry.synced) {
         // workspacesync already ran with older code; queue a single import when ready
         entry.pendingImport = true;
+        entry.importing = true;
       }
     }
 
@@ -180,7 +189,7 @@
      */
     requestSaveAsync(boardId, timeoutMs = 450) {
       const entry = this.instances.get(boardId);
-      if (!entry || !entry.ready) return Promise.resolve(false);
+      if (!entry || !entry.ready || entry.importing) return Promise.resolve(false);
       return new Promise((resolve) => {
         let done = false;
         const finish = (ok) => {
@@ -225,6 +234,7 @@
         if (msg.action === 'workspacesync') {
           entry.synced = true;
           entry.pendingImport = false;
+          entry.importing = false;
           const reply = Object.assign({}, msg, {
             success: true,
             projects: [entry.project]
@@ -243,9 +253,14 @@
           entry.ready = true;
           if (entry.pendingImport) {
             entry.pendingImport = false;
+            const reqId = 'init_' + Math.random().toString(36).slice(2);
+            entry.importing = true;
+            entry.importReqId = reqId;
+            clearTimeout(entry._importTimer);
+            entry._importTimer = setTimeout(() => { entry.importing = false; }, 2500);
             this._post(entry.boardId, {
               type: 'pxteditor',
-              id: 'init_' + Math.random().toString(36).slice(2),
+              id: reqId,
               action: 'importproject',
               project: entry.project,
               response: true
@@ -257,6 +272,10 @@
           return;
         }
         if (msg.action === 'workspacesave' && msg.project && msg.project.text) {
+          if (entry.importing) {
+            this._resolveSaveWaiters(entry, false);
+            return;
+          }
           entry.project = msg.project;
           if (this.callbacks.onProjectUpdated) {
             this.callbacks.onProjectUpdated(entry.boardId, msg.project.text);
@@ -266,14 +285,19 @@
         }
       }
 
+      if (msg.type === 'pxteditor' && typeof msg.id === 'string' && msg.id === entry.importReqId) {
+        clearTimeout(entry._importTimer);
+        entry.importing = false;
+      }
+
       // Resolve saveproject response even if no file diff triggered workspacesave
       if (msg.type === 'pxteditor' && typeof msg.id === 'string' && msg.id.startsWith('save_')) {
-        if (msg.resp && msg.resp.text && this.callbacks.onProjectUpdated) {
+        if (!entry.importing && msg.resp && msg.resp.text && this.callbacks.onProjectUpdated) {
           entry.project = msg.resp;
           this.callbacks.onProjectUpdated(entry.boardId, msg.resp.text);
         }
         // Give workspacesave a brief microtask window, then resolve any remaining waiters
-        setTimeout(() => this._resolveSaveWaiters(entry, true), 40);
+        setTimeout(() => this._resolveSaveWaiters(entry, !entry.importing), 40);
       }
 
       // Real Universal Hex compiled by MakeCode
