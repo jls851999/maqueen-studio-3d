@@ -8,6 +8,89 @@
 
   const ACCENT_PALETTE = [0x10b981, 0x06b6d4, 0xf59e0b, 0x3b82f6, 0xec4899];
 
+  /**
+   * Persistent browser storage (IndexedDB with localStorage fallback)
+   * Stores full projects including 2048x2048 custom track images without hitting 5MB localStorage limits.
+   */
+  const StudioStorage = {
+    DB_NAME: 'MaqueenStudio3D',
+    STORE_NAME: 'projects',
+    KEY: 'autosave_v1',
+
+    _open() {
+      return new Promise((resolve, reject) => {
+        if (!global.indexedDB) return reject(new Error('IndexedDB unavailable'));
+        const req = global.indexedDB.open(this.DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(this.STORE_NAME)) {
+            db.createObjectStore(this.STORE_NAME);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    },
+
+    async save(data) {
+      try {
+        const db = await this._open();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(this.STORE_NAME, 'readwrite');
+          tx.objectStore(this.STORE_NAME).put(data, this.KEY);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+        return true;
+      } catch (_) {
+        try {
+          // Fallback: save lightweight version without large track image if quota exceeded
+          const lite = Object.assign({}, data);
+          if (lite.track) lite.track = Object.assign({}, lite.track, { imageDataUrl: null });
+          localStorage.setItem(this.KEY, JSON.stringify(lite));
+          return true;
+        } catch (__) {
+          return false;
+        }
+      }
+    },
+
+    async load() {
+      try {
+        const db = await this._open();
+        const val = await new Promise((resolve, reject) => {
+          const tx = db.transaction(this.STORE_NAME, 'readonly');
+          const req = tx.objectStore(this.STORE_NAME).get(this.KEY);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+        });
+        db.close();
+        if (val) return val;
+      } catch (_) {}
+      try {
+        const raw = localStorage.getItem(this.KEY);
+        return raw ? JSON.parse(raw) : null;
+      } catch (_) {
+        return null;
+      }
+    },
+
+    async clear() {
+      try {
+        const db = await this._open();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(this.STORE_NAME, 'readwrite');
+          tx.objectStore(this.STORE_NAME).delete(this.KEY);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+      } catch (_) {}
+      try { localStorage.removeItem(this.KEY); } catch (_) {}
+    }
+  };
+
   class MaqueenStudioApp {
     constructor() {
       this.radioBus = new global.VirtualRadioBus();
@@ -18,6 +101,8 @@
       this.simRunning = false;
       this.simPaused = false;
       this.radioPacketCount = 0;
+      this._autosaveTimer = null;
+      this._restoring = false;
 
       // FPS tracker
       this._fpsFrames = 0;
@@ -28,10 +113,24 @@
       this._initComponents();
       this._bindUI();
       this._initDefaultBoards();
-      this.loadPreset('line_follower', false);
+      this._boot();
 
       // Start main 60fps loop
       requestAnimationFrame((t) => this._loop(t));
+    }
+
+    async _boot() {
+      const saved = await StudioStorage.load();
+      if (saved && saved.type === 'maqueen-studio-project' && Array.isArray(saved.boards) && saved.boards.length) {
+        try {
+          await this.restoreProject(saved, true);
+          this.toast('Projet restauré automatiquement (sauvegarde locale)', 'info');
+          return;
+        } catch (err) {
+          console.warn('Autosave restore failed:', err);
+        }
+      }
+      this.loadPreset('line_follower', false);
     }
 
     _initComponents() {
@@ -92,6 +191,9 @@
           if (changed && this.simRunning && !this.simPaused) {
             this._restartBoardRuntime(b);
           }
+          if (changed) {
+            this.scheduleAutosave();
+          }
         },
         onHexDownloaded: (boardId, hexContent, filename) => {
           const safe = (filename || 'microbit-program').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -106,6 +208,7 @@
       // 5. Track surface change listener
       this.trackSurface.onChangeCallback = () => {
         if (this.scene3D) this.scene3D.syncObstacles();
+        this.scheduleAutosave();
       };
     }
 
@@ -344,6 +447,7 @@
         document.getElementById('btn-toggle-gamepad').classList.add('btn-active');
       }
 
+      this.scheduleAutosave();
       this.toast(`Preset chargé : ${preset.title}`, 'info');
       if (autoRun) this.startSimulation();
     }
@@ -503,11 +607,230 @@
       b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
     }
 
+    serializeProject() {
+      const primary = this.getPrimaryRobotBoard();
+      const physParams = primary && primary.physics ? {
+        batteryVoltage: primary.physics.params.batteryVoltage,
+        mass: primary.physics.params.mass,
+        grip: primary.physics.params.grip,
+        motorAsymmetry: primary.physics.params.motorAsymmetry,
+        pwmDeadzone: primary.physics.params.pwmDeadzone,
+        motorTau: primary.physics.params.motorTau
+      } : null;
+
+      return {
+        type: 'maqueen-studio-project',
+        version: 1,
+        savedAt: new Date().toISOString(),
+        activeBoardId: this.activeBoardId,
+        ideView: this.ideView,
+        boards: this.boards.map(b => ({
+          id: b.id,
+          name: b.name,
+          role: b.role,
+          accentColor: b.accentColor,
+          codeTs: b.codeTs || '',
+          codePy: b.codePy || '',
+          lang: b.lang || 'ts'
+        })),
+        track: {
+          currentTrackId: this.trackSurface.currentTrackId || 'custom',
+          spawnPose: this.trackSurface.spawnPose,
+          obstacles: this.trackSurface.obstacles || [],
+          imageDataUrl: this.trackSurface.canvas.toDataURL('image/png')
+        },
+        physics: physParams
+      };
+    }
+
+    scheduleAutosave(immediate = false) {
+      if (this._restoring) return;
+      if (this._autosaveTimer) {
+        clearTimeout(this._autosaveTimer);
+        this._autosaveTimer = null;
+      }
+      const doSave = () => {
+        if (this._restoring) return;
+        const snapshot = this.serializeProject();
+        StudioStorage.save(snapshot);
+      };
+      if (immediate) doSave();
+      else this._autosaveTimer = setTimeout(doSave, 650);
+    }
+
+    async restoreProject(proj, fromAutosave = false) {
+      if (!proj || !Array.isArray(proj.boards) || !proj.boards.length) {
+        throw new Error('Fichier projet invalide (aucune carte micro:bit).');
+      }
+      this._restoring = true;
+      try {
+        this.stopSimulation();
+
+        // 1. Restore track surface (custom imageDataUrl or preset trackId)
+        if (proj.track) {
+          if (proj.track.imageDataUrl) {
+            await this.trackSurface.importJSON(JSON.stringify({
+              version: 1,
+              arenaSize: 2,
+              spawnPose: proj.track.spawnPose || { x: 0, z: 0.48, theta: Math.PI / 2 },
+              obstacles: proj.track.obstacles || [],
+              imageDataUrl: proj.track.imageDataUrl
+            }));
+          } else if (proj.track.currentTrackId && proj.track.currentTrackId !== 'custom') {
+            this.trackSurface.loadPresetTrack(proj.track.currentTrackId);
+          }
+          if (proj.track.currentTrackId) {
+            const sel = document.getElementById('quick-track-select');
+            if (sel && Array.from(sel.options).some(o => o.value === proj.track.currentTrackId)) {
+              sel.value = proj.track.currentTrackId;
+            }
+          }
+        }
+
+        // 2. Remove existing boards cleanly
+        while (this.boards.length > 0) {
+          const old = this.boards.pop();
+          old.runtime.stop();
+          this.radioBus.unregister(old.runtime);
+          this.mcBridge.unmountBoard(old.id);
+          if (old.physics) this.scene3D.removeRobot(old.id);
+        }
+
+        // 3. Recreate boards from saved project
+        for (const bd of proj.boards) {
+          const created = this.addBoard({
+            id: bd.id,
+            name: bd.name || 'micro:bit',
+            role: bd.role || 'robot',
+            codeTs: bd.codeTs || '',
+            codePy: bd.codePy || ''
+          });
+          created.lang = bd.lang === 'py' ? 'py' : 'ts';
+          if (typeof bd.accentColor === 'number') created.accentColor = bd.accentColor;
+        }
+
+        // 4. Restore physics calibration parameters & sync sliders
+        if (proj.physics) {
+          const setSlider = (id, val) => {
+            const el = document.getElementById(id);
+            if (el && typeof val === 'number' && !Number.isNaN(val)) {
+              el.value = val;
+              el.dispatchEvent(new Event('input'));
+            }
+          };
+          setSlider('sl-voltage', proj.physics.batteryVoltage);
+          setSlider('sl-mass', Math.round((proj.physics.mass || 0.128) * 1000));
+          setSlider('sl-grip', proj.physics.grip);
+          setSlider('sl-asym', Number(((proj.physics.motorAsymmetry || 0.028) * 100).toFixed(1)));
+          setSlider('sl-deadzone', proj.physics.pwmDeadzone);
+          setSlider('sl-tau', Math.round((proj.physics.motorTau || 0.075) * 1000));
+        }
+
+        // 5. Select active board & restore view
+        const targetId = this.getBoard(proj.activeBoardId) ? proj.activeBoardId : this.boards[0].id;
+        this.activeBoardId = targetId;
+        this.mcBridge.showOnlyBoard(targetId);
+        this.resetRobotsPosition();
+        this._renderBoardTabs();
+        this._refreshDirectEditor();
+        this._updateMcStatusBanner();
+      } finally {
+        this._restoring = false;
+      }
+      if (!fromAutosave) {
+        this.scheduleAutosave(true);
+      }
+    }
+
+    async exportFullProject() {
+      if (this.ideView === 'code') {
+        this._commitDirectEditorText();
+      } else {
+        await Promise.all(
+          this.boards.map(b => b.mcReady ? this.mcBridge.requestSaveAsync(b.id, 450) : Promise.resolve(false))
+        );
+      }
+      const proj = this.serializeProject();
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+      const filename = `maqueen-projet-${stamp}.mqproj.json`;
+      this._triggerDownload(JSON.stringify(proj, null, 2), filename, 'application/json');
+      this.toast(`Projet complet exporté : ${filename}`, 'success');
+    }
+
+    async importFullProjectFile(file) {
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        if (parsed && parsed.type === 'maqueen-studio-project' && Array.isArray(parsed.boards)) {
+          await this.restoreProject(parsed, false);
+          this.toast(`Projet importé : ${file.name} (${parsed.boards.length} cartes)`, 'success');
+        } else if (parsed && parsed.imageDataUrl) {
+          // User selected a track JSON file -> load it gracefully as track!
+          await this.trackSurface.importJSON(JSON.stringify(parsed));
+          this.resetRobotsPosition();
+          this.scheduleAutosave();
+          this.toast(`Piste JSON chargée : ${file.name}`, 'info');
+        } else {
+          throw new Error('Format JSON non reconnu (attendu : .mqproj.json ou piste).');
+        }
+      } catch (err) {
+        this.toast(`Erreur import projet : ${err.message}`, 'error');
+      }
+    }
+
+    async newBlankProject() {
+      const ok = global.confirm('Créer un nouveau projet vierge ?\nLes modifications actuelles non exportées seront effacées.');
+      if (!ok) return;
+      this.stopSimulation();
+      await StudioStorage.clear();
+
+      this._restoring = true;
+      try {
+        while (this.boards.length > 0) {
+          const old = this.boards.pop();
+          old.runtime.stop();
+          this.radioBus.unregister(old.runtime);
+          this.mcBridge.unmountBoard(old.id);
+          if (old.physics) this.scene3D.removeRobot(old.id);
+        }
+        this.trackSurface.loadPresetTrack('official');
+        document.getElementById('quick-track-select').value = 'official';
+        this.addBoard({
+          id: 'mb_maqueen_1',
+          name: 'Maqueen #1',
+          role: 'robot',
+          codeTs: '// Nouveau projet Maqueen #1\nbasic.showIcon(IconNames.Heart)\n',
+          codePy: '# Nouveau projet Maqueen #1\nbasic.show_icon(IconNames.Heart)\n'
+        });
+        this.addBoard({
+          id: 'mb_gamepad_2',
+          name: 'Gamepad #2',
+          role: 'gamepad',
+          codeTs: '// Nouveau projet Gamepad #2\nradio.setGroup(1)\nbasic.showIcon(IconNames.SmallDiamond)\n',
+          codePy: '# Nouveau projet Gamepad #2\nradio.set_group(1)\nbasic.show_icon(IconNames.SmallDiamond)\n'
+        });
+        document.getElementById('btn-reset-phys').click();
+        this.selectBoard('mb_maqueen_1');
+        this.resetRobotsPosition();
+      } finally {
+        this._restoring = false;
+      }
+      this.scheduleAutosave(true);
+      this.toast('Nouveau projet vierge créé !', 'info');
+    }
+
     async importUploadedFile(file) {
       const b = this.getBoard(this.activeBoardId);
       if (!b || !file) return;
-      const text = await file.text();
       const lower = file.name.toLowerCase();
+
+      // Full project or track JSON dropped/imported
+      if (lower.endsWith('.json') || lower.endsWith('.mqproj')) {
+        await this.importFullProjectFile(file);
+        return;
+      }
+
+      const text = await file.text();
 
       if (lower.endsWith('.hex')) {
         // Send to MakeCode iframe too if ready
@@ -524,6 +847,7 @@
             if (!extracted.files['main.ts']) b.lang = 'py';
           }
           this._refreshDirectEditor();
+          this.scheduleAutosave();
           this.toast(`Fichier .hex importé (${extracted.name}) sur ${b.name}`, 'info');
           if (this.simRunning) this._restartBoardRuntime(b);
         } catch (err) {
@@ -534,6 +858,7 @@
         b.lang = 'py';
         this.mcBridge.importCode(b.id, b.name, b.role, b.codeTs, b.codePy);
         this._refreshDirectEditor();
+        this.scheduleAutosave();
         this.toast(`Fichier Python importé : ${file.name}`, 'info');
         if (this.simRunning) this._restartBoardRuntime(b);
       } else {
@@ -541,6 +866,7 @@
         b.lang = 'ts';
         this.mcBridge.importCode(b.id, b.name, b.role, b.codeTs, b.codePy);
         this._refreshDirectEditor();
+        this.scheduleAutosave();
         this.toast(`Code TS/JS importé : ${file.name}`, 'info');
         if (this.simRunning) this._restartBoardRuntime(b);
       }
@@ -549,7 +875,7 @@
     async exportActiveBoardHex() {
       const b = this.getBoard(this.activeBoardId);
       if (!b) return;
-      this._commitDirectEditorText();
+      if (this.ideView === 'code') this._commitDirectEditorText();
 
       // If MakeCode iframe is ready, ask MakeCode to compile a real flashable ARM Universal Hex!
       if (b.mcReady && this.mcBridge.requestCompileHex(b.id)) {
@@ -562,8 +888,7 @@
         'pxt.json': this.mcBridge.buildPxtJson(b.name, b.role),
         'main.ts': b.codeTs,
         'main.py': b.codePy,
-        'main.blocks': '<xml xmlns="https://developers.google.com/blockly/xml"></xml>',
-        'README.md': `# ${b.name}\n`
+        'main.blocks': '<xml xmlns="https://developers.google.com/blockly/xml"></xml>'
       };
       const hexStr = await global.MicrobitHexCodec.buildPortablePxtHex(files, b.name);
       const safe = b.name.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -664,6 +989,24 @@
         e.currentTarget.textContent = muted ? '🔇' : '🔊';
       });
 
+      // Full Project Management: New / Import / Export (.mqproj.json)
+      document.getElementById('btn-new-project').addEventListener('click', () => this.newBlankProject());
+      const projInput = document.getElementById('project-import-input');
+      document.getElementById('btn-import-project').addEventListener('click', () => projInput.click());
+      projInput.addEventListener('change', () => {
+        if (projInput.files[0]) this.importFullProjectFile(projInput.files[0]);
+        projInput.value = '';
+      });
+      document.getElementById('btn-export-project').addEventListener('click', () => this.exportFullProject());
+
+      // Save automatically when leaving or closing tab
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') this.scheduleAutosave(true);
+      });
+      window.addEventListener('beforeunload', () => {
+        this.scheduleAutosave(true);
+      });
+
       // Import / Export .hex
       const fileInput = document.getElementById('file-import-input');
       document.getElementById('btn-import-file').addEventListener('click', () => fileInput.click());
@@ -691,6 +1034,7 @@
       // Live-sync Direct Code Editor textarea to active board on every edit/paste
       document.getElementById('code-textarea').addEventListener('input', () => {
         this._commitDirectEditorText();
+        this.scheduleAutosave();
       });
 
       // IDE View Switcher (MakeCode iframe vs Direct Code Editor)
@@ -901,6 +1245,7 @@
           for (const b of this.boards) {
             if (b.physics) b.physics.setParam(paramKey, transform(raw));
           }
+          this.scheduleAutosave();
         });
       };
       bindPhysSlider('sl-voltage', 'val-voltage', 'batteryVoltage', v => v, v => `${v.toFixed(1)} V`);
@@ -928,6 +1273,7 @@
         const role = document.getElementById('new-board-role').value;
         const nb = this.addBoard({ name, role });
         this.selectBoard(nb.id);
+        this.scheduleAutosave();
         modal.classList.remove('is-open');
         this.toast(`Carte ajoutée : ${nb.name}`, 'info');
       });

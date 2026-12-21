@@ -64,7 +64,7 @@
   </script>
 
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310b981'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='14' fill='%23052e1e'%3EMQ%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="css/studio.css" />
+  <link rel="stylesheet" href="css/studio.css?v=20261221" />
 </head>
 <body>
   <noscript>
@@ -113,11 +113,15 @@
 
       <!-- I/O & Panel Toggles -->
       <div class="topbar-group">
-        <button id="btn-import-file" class="btn-sm" title="Importer un fichier .hex MakeCode, .ts, .js ou .py">⬆ Importer .hex</button>
-        <input id="file-import-input" type="file" accept=".hex,.ts,.js,.py" style="display:none" />
-        <button id="btn-export-hex" class="btn-sm" title="Compiler / Exporter le projet actif en .hex">⬇ Exporter .hex</button>
-        <button id="btn-toggle-editor" class="btn-sm" title="Ouvrir l'éditeur de piste & obstacles 3D">✎ Éditeur Piste</button>
-        <button id="btn-toggle-gamepad" class="btn-sm btn-active" title="Afficher/Masquer la télécommande">🎮 Manette</button>
+        <button id="btn-new-project" class="btn-sm" title="Nouveau projet vierge (efface la sauvegarde auto)">📄 Nouveau</button>
+        <button id="btn-import-project" class="btn-sm" title="Importer un projet complet (.mqproj.json)">📂 Ouvrir</button>
+        <input id="project-import-input" type="file" accept=".json,.mqproj" style="display:none" />
+        <button id="btn-export-project" class="btn-sm" title="Exporter tout le projet (codes, cartes, piste, physique)">💾 Sauver</button>
+        <button id="btn-import-file" class="btn-sm" title="Importer un fichier .hex MakeCode, .ts, .js ou .py">⬆ .hex</button>
+        <input id="file-import-input" type="file" accept=".hex,.ts,.js,.py,.json,.mqproj" style="display:none" />
+        <button id="btn-export-hex" class="btn-sm" title="Compiler / Exporter la carte active en .hex">⬇ .hex</button>
+        <button id="btn-toggle-editor" class="btn-sm" title="Ouvrir l'éditeur de piste & obstacles 3D">✎ Piste</button>
+        <button id="btn-toggle-gamepad" class="btn-sm btn-active" title="Afficher/Masquer la télécommande">🎮</button>
         <button id="btn-mute" class="btn-sm" title="Activer/Couper le buzzer audio">🔊</button>
       </div>
     </header>
@@ -392,8 +396,8 @@
   <!-- Drag & Drop Overlay -->
   <div class="drop-overlay" id="drop-overlay">
     <div class="drop-box">
-      <h2 style="margin:0 0 8px 0">Déposez votre fichier micro:bit</h2>
-      <p style="margin:0;color:var(--text-secondary)">Supporte Universal Hex (<strong>.hex</strong>), TypeScript (<strong>.ts</strong>), JavaScript (<strong>.js</strong>) et Python (<strong>.py</strong>)</p>
+      <h2 style="margin:0 0 8px 0">Déposez votre projet ou fichier micro:bit</h2>
+      <p style="margin:0;color:var(--text-secondary)">Supporte Projet complet (<strong>.mqproj.json</strong>), Piste (<strong>.json</strong>), Universal Hex (<strong>.hex</strong>), TypeScript (<strong>.ts</strong>), JavaScript (<strong>.js</strong>) et Python (<strong>.py</strong>)</p>
     </div>
   </div>
 
@@ -405,15 +409,15 @@
   <script src="vendor/lzma_worker-min.js"></script>
 
   <!-- Simulator Modules -->
-  <script src="js/audio.js"></script>
-  <script src="js/hex-codec.js"></script>
-  <script src="js/physics.js"></script>
-  <script src="js/track-editor.js"></script>
-  <script src="js/scene3d.js"></script>
-  <script src="js/runtime.js"></script>
-  <script src="js/makecode-bridge.js"></script>
-  <script src="js/gamepad-ui.js"></script>
-  <script src="js/presets.js"></script>
-  <script src="js/app.js"></script>
+  <script src="js/audio.js?v=20261221"></script>
+  <script src="js/hex-codec.js?v=20261221"></script>
+  <script src="js/physics.js?v=20261221"></script>
+  <script src="js/track-editor.js?v=20261221"></script>
+  <script src="js/scene3d.js?v=20261221"></script>
+  <script src="js/runtime.js?v=20261221"></script>
+  <script src="js/makecode-bridge.js?v=20261221"></script>
+  <script src="js/gamepad-ui.js?v=20261221"></script>
+  <script src="js/presets.js?v=20261221"></script>
+  <script src="js/app.js?v=20261221"></script>
 </body>
 </html>

@@ -32,14 +32,13 @@
         name: name || 'MaqueenSim',
         description: '',
         dependencies: deps,
-        files: ['main.blocks', 'main.ts', 'README.md'],
+        files: ['main.blocks', 'main.ts'],
         preferredEditor: 'tsprj'
       }, null, 4);
     }
 
     createProjectPayload(name, role, codeTs, codePy) {
       const text = {
-        'README.md': `# ${name}\nProjet simulateur Maqueen 3D + micro:bit.`,
         'pxt.json': this.buildPxtJson(name, role),
         'main.ts': codeTs || '// Écrivez votre code micro:bit ici\n',
         'main.blocks': '<xml xmlns="https://developers.google.com/blockly/xml"></xml>'

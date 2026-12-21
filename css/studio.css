@@ -211,8 +211,8 @@ select:focus, input:focus {
 }
 
 .preset-select {
-  max-width: 195px;
-  font-size: 11.5px;
+  max-width: 150px;
+  font-size: 11px;
   padding: 4px 6px;
   font-weight: 500;
 }
