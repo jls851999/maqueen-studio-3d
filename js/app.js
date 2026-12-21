@@ -64,12 +64,13 @@
           const b = this.getBoard(boardId);
           if (!b) return;
           b.files = files;
+          b.lastSyncedAt = new Date().toLocaleTimeString('fr-FR', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
           let changed = false;
-          if (files['main.ts'] && files['main.ts'].trim() && files['main.ts'] !== b.codeTs) {
+          if (typeof files['main.ts'] === 'string' && files['main.ts'].trim() && files['main.ts'] !== b.codeTs) {
             b.codeTs = files['main.ts'];
             changed = true;
           }
-          if (files['main.py'] && files['main.py'].trim() && files['main.py'] !== b.codePy) {
+          if (typeof files['main.py'] === 'string' && files['main.py'].trim() && files['main.py'] !== b.codePy) {
             b.codePy = files['main.py'];
             changed = true;
           }
@@ -84,8 +85,9 @@
               }
             } catch (_) {}
           }
-          if (changed && boardId === this.activeBoardId) {
-            this._refreshDirectEditor();
+          if (boardId === this.activeBoardId) {
+            this._updateMcStatusBanner();
+            if (changed) this._refreshDirectEditor();
           }
           if (changed && this.simRunning && !this.simPaused) {
             this._restartBoardRuntime(b);
@@ -290,7 +292,8 @@
       const txt = document.getElementById('mc-status-text');
       if (!b) return;
       if (b.mcReady) {
-        txt.textContent = `MakeCode connecté (${b.name}) · Sync auto active`;
+        const syncSuffix = b.lastSyncedAt ? ` · Dernière sync ${b.lastSyncedAt}` : ' · Sync auto active';
+        txt.textContent = `MakeCode connecté (${b.name})${syncSuffix}`;
         banner.querySelector('.sim-dot').style.background = '#10b981';
       } else {
         txt.textContent = `MakeCode en chargement (${b.name}) · Utilisez « Code Direct » ou patientez`;
@@ -355,10 +358,14 @@
       return res;
     }
 
-    startSimulation() {
-      // Save any edits in direct editor before starting
+    async startSimulation() {
+      // Save any edits in direct editor or flush latest code from MakeCode iframes before starting
       if (this.ideView === 'code') {
         this._commitDirectEditorText();
+      } else {
+        await Promise.all(
+          this.boards.map(b => b.mcReady ? this.mcBridge.requestSaveAsync(b.id, 450) : Promise.resolve(false))
+        );
       }
       this.simRunning = true;
       this.simPaused = false;
@@ -688,8 +695,9 @@
 
       // IDE View Switcher (MakeCode iframe vs Direct Code Editor)
       document.querySelectorAll('#ide-view-switch button').forEach(btn => {
-        btn.addEventListener('click', () => {
-          if (this.ideView === 'code' && btn.dataset.view !== 'code') {
+        btn.addEventListener('click', async () => {
+          const prevView = this.ideView;
+          if (prevView === 'code' && btn.dataset.view !== 'code') {
             this._commitDirectEditorText();
           }
           this.ideView = btn.dataset.view;
@@ -697,6 +705,9 @@
           const mcHost = document.getElementById('makecode-host');
           const codeWrap = document.getElementById('code-editor-wrap');
           if (this.ideView === 'code') {
+            if (prevView === 'makecode' && this.activeBoardId) {
+              await this.mcBridge.requestSaveAsync(this.activeBoardId, 350);
+            }
             mcHost.style.display = 'none';
             codeWrap.classList.add('is-visible');
             this._refreshDirectEditor();
@@ -730,10 +741,14 @@
       document.getElementById('btn-mc-ext').addEventListener('click', () => {
         if (this.activeBoardId) this.mcBridge.openExtensions(this.activeBoardId);
       });
-      document.getElementById('btn-sync-mc').addEventListener('click', () => {
-        if (this.activeBoardId) {
-          this.mcBridge.requestSave(this.activeBoardId);
-          this.toast('Synchronisation demandée à MakeCode…', 'info');
+      document.getElementById('btn-sync-mc').addEventListener('click', async () => {
+        if (!this.activeBoardId) return;
+        const ok = await this.mcBridge.requestSaveAsync(this.activeBoardId, 800);
+        if (ok) {
+          this._refreshDirectEditor();
+          this.toast('Code MakeCode synchronisé !', 'success');
+        } else {
+          this.toast('MakeCode encore en chargement ou aucune modification.', 'info');
         }
       });
 

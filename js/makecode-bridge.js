@@ -6,12 +6,14 @@
 (function (global) {
   'use strict';
 
-  const MAKECODE_BASE = 'https://makecode.microbit.org/?controller=1&ws=mem&nocookiebanner=1';
+  // Note: Do NOT pass ws=mem! controller=1 without ws=mem activates MakeCode's iframeworkspace,
+  // which sends workspacesync on load and workspacesave to the parent window on every edit.
+  const MAKECODE_BASE = 'https://makecode.microbit.org/?controller=1&nocookiebanner=1';
 
   class MakeCodeBridge {
     constructor(callbacks = {}) {
       this.callbacks = callbacks; // onProjectUpdated(boardId, files), onHexDownloaded(boardId, hexText, name), onReady(boardId)
-      this.instances = new Map(); // boardId -> { iframe, ready, projectFiles, pendingCompile, container }
+      this.instances = new Map(); // boardId -> { iframe, ready, synced, pendingImport, name, role, project, saveWaiters }
       this._boundMessage = (ev) => this._onMessage(ev);
       window.addEventListener('message', this._boundMessage, false);
     }
@@ -66,7 +68,8 @@
         pendingImport: false,
         name: initialName,
         role,
-        project: this.createProjectPayload(initialName, role, initialCodeTs, initialCodePy)
+        project: this.createProjectPayload(initialName, role, initialCodeTs, initialCodePy),
+        saveWaiters: []
       };
       this.instances.set(boardId, entry);
       return entry;
@@ -75,6 +78,7 @@
     unmountBoard(boardId) {
       const entry = this.instances.get(boardId);
       if (!entry) return;
+      this._resolveSaveWaiters(entry, false);
       if (entry.iframe && entry.iframe.parentNode) {
         entry.iframe.parentNode.removeChild(entry.iframe);
       }
@@ -96,6 +100,12 @@
       } catch (_) {
         return false;
       }
+    }
+
+    _resolveSaveWaiters(entry, saved) {
+      if (!entry || !entry.saveWaiters || !entry.saveWaiters.length) return;
+      const waiters = entry.saveWaiters.splice(0);
+      for (const fn of waiters) fn(saved);
     }
 
     importCode(boardId, name, role, codeTs, codePy, filesOverride) {
@@ -156,11 +166,35 @@
     }
 
     requestSave(boardId) {
+      const entry = this.instances.get(boardId);
+      if (!entry || !entry.ready) return false;
       return this._post(boardId, {
         type: 'pxteditor',
         id: 'save_' + Math.random().toString(36).slice(2),
         action: 'saveproject',
         response: true
+      });
+    }
+
+    /**
+     * Request a save from MakeCode and wait until workspacesave arrives (or timeoutMs elapses).
+     */
+    requestSaveAsync(boardId, timeoutMs = 450) {
+      const entry = this.instances.get(boardId);
+      if (!entry || !entry.ready) return Promise.resolve(false);
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (ok) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve(ok);
+        };
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        entry.saveWaiters.push(finish);
+        if (!this.requestSave(boardId)) {
+          finish(false);
+        }
       });
     }
 
@@ -193,9 +227,16 @@
           entry.synced = true;
           entry.pendingImport = false;
           const reply = Object.assign({}, msg, {
+            success: true,
             projects: [entry.project]
           });
           entry.iframe.contentWindow.postMessage(reply, '*');
+          return;
+        }
+        if (msg.action === 'workspaceloaded' || msg.action === 'workspacereset') {
+          if (msg.response) {
+            entry.iframe.contentWindow.postMessage(Object.assign({}, msg, { success: true }), '*');
+          }
           return;
         }
         if (msg.action === 'editorcontentloaded') {
@@ -221,8 +262,19 @@
           if (this.callbacks.onProjectUpdated) {
             this.callbacks.onProjectUpdated(entry.boardId, msg.project.text);
           }
+          this._resolveSaveWaiters(entry, true);
           return;
         }
+      }
+
+      // Resolve saveproject response even if no file diff triggered workspacesave
+      if (msg.type === 'pxteditor' && typeof msg.id === 'string' && msg.id.startsWith('save_')) {
+        if (msg.resp && msg.resp.text && this.callbacks.onProjectUpdated) {
+          entry.project = msg.resp;
+          this.callbacks.onProjectUpdated(entry.boardId, msg.resp.text);
+        }
+        // Give workspacesave a brief microtask window, then resolve any remaining waiters
+        setTimeout(() => this._resolveSaveWaiters(entry, true), 40);
       }
 
       // Real Universal Hex compiled by MakeCode
