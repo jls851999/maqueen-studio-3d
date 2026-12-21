@@ -64,7 +64,7 @@
   </script>
 
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310b981'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='14' fill='%23052e1e'%3EMQ%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="css/studio.css?v=20261221" />
+  <link rel="stylesheet" href="css/studio.css?v=20261221b" />
 </head>
 <body>
   <noscript>
@@ -203,6 +203,7 @@
               <button type="button" id="btn-toggle-us" class="is-active" title="Afficher/Masquer le cône ultrason HC-SR04">Cône US</button>
               <button type="button" id="btn-toggle-trail" class="is-active" title="Afficher/Masquer le traceur de trajectoire">Trace</button>
               <button type="button" id="btn-clear-trail" title="Effacer la trajectoire au sol">✕ Trace</button>
+              <button type="button" id="btn-expand-sim" title="Agrandir / Rétrécir la fenêtre de simulation (Échap pour réduire)">⛶ Agrandir</button>
             </div>
           </div>
 
@@ -253,6 +254,8 @@
             Glisser le robot pour déplacer · Molette/Shift pour pivoter · Cliquer A / B / Logo sur le micro:bit 3D
           </div>
         </div>
+
+        <div class="splitter-h" id="splitter-bottom" title="Glisser pour agrandir ou rétrécir la fenêtre de simulation"></div>
 
         <!-- Bottom Telemetry / Radio / Serial / Physics Drawer -->
         <section class="drawer" id="studio-drawer">
@@ -409,15 +412,15 @@
   <script src="vendor/lzma_worker-min.js"></script>
 
   <!-- Simulator Modules -->
-  <script src="js/audio.js?v=20261221"></script>
-  <script src="js/hex-codec.js?v=20261221"></script>
-  <script src="js/physics.js?v=20261221"></script>
-  <script src="js/track-editor.js?v=20261221"></script>
-  <script src="js/scene3d.js?v=20261221"></script>
-  <script src="js/runtime.js?v=20261221"></script>
-  <script src="js/makecode-bridge.js?v=20261221"></script>
-  <script src="js/gamepad-ui.js?v=20261221"></script>
-  <script src="js/presets.js?v=20261221"></script>
-  <script src="js/app.js?v=20261221"></script>
+  <script src="js/audio.js?v=20261221b"></script>
+  <script src="js/hex-codec.js?v=20261221b"></script>
+  <script src="js/physics.js?v=20261221b"></script>
+  <script src="js/track-editor.js?v=20261221b"></script>
+  <script src="js/scene3d.js?v=20261221b"></script>
+  <script src="js/runtime.js?v=20261221b"></script>
+  <script src="js/makecode-bridge.js?v=20261221b"></script>
+  <script src="js/gamepad-ui.js?v=20261221b"></script>
+  <script src="js/presets.js?v=20261221b"></script>
+  <script src="js/app.js?v=20261221b"></script>
 </body>
 </html>

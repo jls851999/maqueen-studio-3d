@@ -679,17 +679,50 @@ select:focus, input:focus {
 }
 
 /* Bottom Telemetry / Radio / Serial / Physics Drawer */
+/* Horizontal Resizable Splitter (Viewport / Drawer) */
+.splitter-h {
+  height: 6px;
+  min-height: 6px;
+  cursor: ns-resize;
+  background: var(--bg-app);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  position: relative;
+  flex-shrink: 0;
+  transition: background 0.14s ease;
+}
+.splitter-h::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 36px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+.splitter-h:hover,
+.splitter-h.is-dragging {
+  background: rgba(16, 185, 129, 0.25);
+}
+
+/* Expanded 3D Simulation Mode */
+.workspace.is-sim-expanded #pane-ide,
+.workspace.is-sim-expanded #splitter-left {
+  display: none !important;
+}
+
 .drawer {
   height: 196px;
   min-height: 36px;
   background: var(--bg-surface);
-  border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
 }
 
 .drawer.is-collapsed {
-  height: 34px;
+  height: 34px !important;
 }
 
 .drawer-header {
@@ -898,6 +931,14 @@ select:focus, input:focus {
   font-size: 13px;
 }
 
+.gp-hw-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .gp-hw-status {
   font-size: 11px;
   color: var(--text-muted);
@@ -906,6 +947,22 @@ select:focus, input:focus {
 .gp-hw-status.is-connected {
   color: #34d399;
   font-weight: 600;
+}
+
+.gp-hw-btn {
+  font-size: 10.5px !important;
+  padding: 2px 7px !important;
+}
+
+.gp-hw-help {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(6, 182, 212, 0.1);
+  border: 1px solid rgba(6, 182, 212, 0.35);
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.35;
 }
 
 .gp-shoulders {

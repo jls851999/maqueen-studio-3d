@@ -50,7 +50,13 @@
               <span class="gp-badge">DFR0536 V4.0</span>
               <span class="gp-title">Télécommande micro:bit #2</span>
             </div>
-            <div class="gp-hw-status" id="gp-hw-status">Clavier actif (ZQSD / Flèches)</div>
+            <div class="gp-hw-bar">
+              <div class="gp-hw-status" id="gp-hw-status">Clavier actif (ZQSD / Flèches)</div>
+              <button type="button" class="btn-sm gp-hw-btn" id="gp-hw-connect-btn" title="Connecter une manette Switch, PS5 ou Xbox (USB ou Bluetooth)">🎮 PS5 / Xbox / Switch</button>
+            </div>
+            <div class="gp-hw-help" id="gp-hw-help" style="display:none">
+              Branchez votre manette <strong>Switch, PS5 ou Xbox</strong> en USB ou Bluetooth, puis <strong>appuyez sur n'importe quel bouton</strong> pour l'activer (sans vibration).
+            </div>
           </div>
 
           <!-- Top Shoulder Triggers L / R -->
@@ -91,25 +97,25 @@
             </div>
 
             <div class="gp-color-diamond">
-              <button type="button" class="gp-cbtn gp-cbtn-red" data-btn="C" id="gp-btn-red" title="Bouton Rouge C (P13) — Touche 1">
+              <button type="button" class="gp-cbtn gp-cbtn-red" data-btn="C" id="gp-btn-red" title="Bouton Rouge C (P13) — Haut (△/Y/X) · Touche 1">
                 <span>C</span><small>P13</small>
               </button>
-              <button type="button" class="gp-cbtn gp-cbtn-green" data-btn="D" id="gp-btn-green" title="Bouton Vert D (P14) — Touche 2">
+              <button type="button" class="gp-cbtn gp-cbtn-green" data-btn="D" id="gp-btn-green" title="Bouton Vert D (P14) — Droite (○/B/A) · Touche 2">
                 <span>D</span><small>P14</small>
               </button>
-              <button type="button" class="gp-cbtn gp-cbtn-blue" data-btn="E" id="gp-btn-blue" title="Bouton Bleu E (P15) — Touche 3">
+              <button type="button" class="gp-cbtn gp-cbtn-blue" data-btn="E" id="gp-btn-blue" title="Bouton Bleu E (P15) — Bas (✕/A/B) · Touche 3">
                 <span>E</span><small>P15</small>
               </button>
-              <button type="button" class="gp-cbtn gp-cbtn-yellow" data-btn="F" id="gp-btn-yellow" title="Bouton Jaune F (P16) — Touche 4">
+              <button type="button" class="gp-cbtn gp-cbtn-yellow" data-btn="F" id="gp-btn-yellow" title="Bouton Jaune F (P16) — Gauche (□/X/Y) · Touche 4">
                 <span>F</span><small>P16</small>
               </button>
             </div>
           </div>
 
           <div class="gp-footer-hints">
-            <span><strong>Joystick:</strong> Flèches / WASD / ZQSD</span>
-            <span><strong>Couleurs:</strong> 1·2·3·4</span>
-            <span><strong>L/R/Z:</strong> Q · E · Espace</span>
+            <span><strong>Joystick :</strong> Stick G · Flèches / ZQSD</span>
+            <span><strong>4 Boutons :</strong> △○✕□ / YBAX · 1·2·3·4</span>
+            <span><strong>Gâchettes / Z :</strong> L1/L2 · R1/R2 · L3</span>
           </div>
         </div>
       `;
@@ -130,6 +136,9 @@
       this.readoutEl = this.container.querySelector('#gp-joy-readout');
       this.vibIndEl = this.container.querySelector('#gp-vib-ind');
       this.hwStatusEl = this.container.querySelector('#gp-hw-status');
+      this.hwConnectBtn = this.container.querySelector('#gp-hw-connect-btn');
+      this.hwHelpEl = this.container.querySelector('#gp-hw-help');
+      this.hwEnabled = true;
     }
 
     _setButtonState(code, isDown) {
@@ -239,6 +248,55 @@
       };
       this.wellEl.addEventListener('pointerup', releaseStick);
       this.wellEl.addEventListener('pointercancel', releaseStick);
+
+      // Hardware Gamepad (Switch / PS5 / Xbox) connect & toggle button
+      if (this.hwConnectBtn) {
+        this.hwConnectBtn.addEventListener('click', () => {
+          const pads = navigator.getGamepads ? Array.from(navigator.getGamepads()).filter(p => p && p.connected) : [];
+          if (pads.length > 0) {
+            this.hwEnabled = !this.hwEnabled;
+            this.hwHelpEl.style.display = 'none';
+            if (!this.hwEnabled) {
+              for (const c of ['A', 'B', 'C', 'D', 'E', 'F', 'Z']) this._setButtonState(c, false);
+              if (!this.draggingStick) this._setJoystickNorm(0, 0);
+              this.hwStatusEl.textContent = 'Manette en pause (Clavier actif)';
+              this.hwStatusEl.classList.remove('is-connected');
+              this.hwConnectBtn.textContent = '🎮 Réactiver manette';
+              this.hwConnectBtn.classList.remove('btn-active');
+            } else {
+              this.hwGamepadName = null; // force status refresh on next frame
+            }
+          } else {
+            const open = this.hwHelpEl.style.display !== 'none';
+            this.hwHelpEl.style.display = open ? 'none' : 'block';
+          }
+        });
+      }
+
+      window.addEventListener('gamepadconnected', () => {
+        this.hwEnabled = true;
+        this.hwGamepadName = null;
+        if (this.hwHelpEl) this.hwHelpEl.style.display = 'none';
+      });
+      window.addEventListener('gamepaddisconnected', () => {
+        this.hwGamepadName = null;
+        for (const c of ['A', 'B', 'C', 'D', 'E', 'F', 'Z']) this._setButtonState(c, false);
+        if (!this.draggingStick) this._setJoystickNorm(0, 0);
+        this.hwStatusEl.textContent = 'Clavier actif (ZQSD / Flèches)';
+        this.hwStatusEl.classList.remove('is-connected');
+        if (this.hwConnectBtn) {
+          this.hwConnectBtn.textContent = '🎮 PS5 / Xbox / Switch';
+          this.hwConnectBtn.classList.remove('btn-active');
+        }
+      });
+    }
+
+    _detectControllerLabel(id) {
+      const s = String(id || '').toLowerCase();
+      if (/xbox|045e|xinput/.test(s)) return 'Manette Xbox';
+      if (/pro controller|joy-con|nintendo|057e|switch/.test(s)) return 'Manette Switch';
+      if (/dualsense|054c|playstation|ps5|ps4|wireless controller/.test(s)) return 'Manette PS5 / PS';
+      return 'Manette USB/BT';
     }
 
     _bindKeyboard() {
@@ -286,44 +344,80 @@
     }
 
     /**
-     * Called every animation frame: polls Keyboard directional keys & Web Gamepad API (USB/Bluetooth)
-     * and updates 5x5 LED matrix + vibration indicator from the linked micro:bit runtime.
+     * Called every animation frame: polls Keyboard directional keys & Web Gamepad API (Switch / PS5 / Xbox)
+     * without any rumble/vibration, and updates 5x5 LED matrix from the linked micro:bit runtime.
      */
     update(mbState) {
-      // 1. Poll physical USB/Bluetooth Gamepad via Web Gamepad API
+      // 1. Poll physical USB/Bluetooth Gamepad (Switch / PS5 / Xbox) — buttons + triggers + stick only, NO rumble
       let hwActive = false;
-      if (navigator.getGamepads) {
+      if (this.hwEnabled && navigator.getGamepads) {
         const pads = navigator.getGamepads();
         const pad = pads && Array.from(pads).find(p => p && p.connected);
         if (pad) {
           hwActive = true;
           if (this.hwGamepadName !== pad.id) {
             this.hwGamepadName = pad.id;
-            this.hwStatusEl.textContent = `Manette USB/BT : ${pad.id.slice(0, 26)}`;
+            const label = this._detectControllerLabel(pad.id);
+            this.hwStatusEl.textContent = `● ${label} connectée`;
             this.hwStatusEl.classList.add('is-connected');
+            if (this.hwHelpEl) this.hwHelpEl.style.display = 'none';
+            if (this.hwConnectBtn) {
+              this.hwConnectBtn.textContent = `✓ ${label}`;
+              this.hwConnectBtn.classList.add('btn-active');
+            }
           }
+
           if (!this.draggingStick) {
-            const ax = Math.abs(pad.axes[0] || 0) > 0.08 ? pad.axes[0] : 0;
-            const ay = Math.abs(pad.axes[1] || 0) > 0.08 ? -(pad.axes[1]) : 0;
+            const deadzone = 0.09;
+            const shapeAxis = (v) => {
+              const av = Math.abs(v || 0);
+              if (av <= deadzone) return 0;
+              return Math.sign(v) * Math.min(1, (av - deadzone) / (1 - deadzone));
+            };
+            let ax = shapeAxis(pad.axes[0]);
+            let ay = shapeAxis(-(pad.axes[1] || 0));
+
+            // D-Pad fallback if left stick is centered
+            if (ax === 0 && ay === 0 && pad.buttons.length >= 16) {
+              if (pad.buttons[14]?.pressed) ax -= 1; // D-Pad Left
+              if (pad.buttons[15]?.pressed) ax += 1; // D-Pad Right
+              if (pad.buttons[12]?.pressed) ay += 1; // D-Pad Up
+              if (pad.buttons[13]?.pressed) ay -= 1; // D-Pad Down
+            }
             this._setJoystickNorm(ax, ay);
           }
+
           if (pad.buttons.length >= 6) {
-            this._setButtonState('C', !!pad.buttons[1]?.pressed); // B/Circle -> Red
-            this._setButtonState('D', !!pad.buttons[0]?.pressed); // A/Cross -> Green
-            this._setButtonState('E', !!pad.buttons[2]?.pressed); // X/Square -> Blue
-            this._setButtonState('F', !!pad.buttons[3]?.pressed); // Y/Triangle -> Yellow
-            this._setButtonState('A', !!pad.buttons[4]?.pressed); // L1
-            this._setButtonState('B', !!pad.buttons[5]?.pressed); // R1
+            // Exact physical diamond match (W3C Standard Gamepad: PS5 / Xbox / Switch Pro):
+            // Top (△/Y/X = btn 3) -> Red C (P13), Right (○/B/A = btn 1) -> Green D (P14),
+            // Bottom (✕/A/B = btn 0) -> Blue E (P15), Left (□/X/Y = btn 2) -> Yellow F (P16)
+            this._setButtonState('C', !!pad.buttons[3]?.pressed);
+            this._setButtonState('D', !!pad.buttons[1]?.pressed);
+            this._setButtonState('E', !!pad.buttons[0]?.pressed);
+            this._setButtonState('F', !!pad.buttons[2]?.pressed);
+
+            // Both shoulder bumpers (L1/R1, LB/RB, L/R) AND analog triggers (L2/R2, LT/RT, ZL/ZR)
+            const trigL = !!pad.buttons[4]?.pressed || !!pad.buttons[6]?.pressed || (pad.buttons[6]?.value > 0.25);
+            const trigR = !!pad.buttons[5]?.pressed || !!pad.buttons[7]?.pressed || (pad.buttons[7]?.value > 0.25);
+            this._setButtonState('A', trigL);
+            this._setButtonState('B', trigR);
+
+            // Left stick click (L3) -> Z (P8)
             if (pad.buttons[10]) this._setButtonState('Z', !!pad.buttons[10].pressed);
           }
         } else if (this.hwGamepadName) {
           this.hwGamepadName = null;
-          this.hwStatusEl.textContent = 'Clavier actif (WASD / Flèches)';
+          for (const c of ['A', 'B', 'C', 'D', 'E', 'F', 'Z']) this._setButtonState(c, false);
+          this.hwStatusEl.textContent = 'Clavier actif (ZQSD / Flèches)';
           this.hwStatusEl.classList.remove('is-connected');
+          if (this.hwConnectBtn) {
+            this.hwConnectBtn.textContent = '🎮 PS5 / Xbox / Switch';
+            this.hwConnectBtn.classList.remove('btn-active');
+          }
         }
       }
 
-      // 2. Keyboard directional emulation (if not dragging with mouse and no HW gamepad axis active)
+      // 2. Keyboard directional emulation (if not dragging with mouse and no HW gamepad active)
       if (!this.draggingStick && !hwActive) {
         let kx = 0, ky = 0;
         if (this.keysDown.has('ArrowLeft') || this.keysDown.has('KeyA')) kx -= 1;
@@ -350,7 +444,7 @@
         }
       }
 
-      // 4. Sync vibration motor + P12 LED feedback
+      // 4. Sync visual P12 LED indicator (no physical controller vibration)
       const vib = !!(mbState && mbState.vibrating);
       this.shellEl.classList.toggle('is-vibrating', vib);
       this.vibIndEl.classList.toggle('is-active', vib);

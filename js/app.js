@@ -1134,6 +1134,35 @@
       });
       document.getElementById('btn-clear-trail').addEventListener('click', () => this.scene3D.clearTrail());
 
+      // Expand / Shrink 3D Simulation Viewport
+      const expandBtn = document.getElementById('btn-expand-sim');
+      const setSimExpanded = (expanded) => {
+        const ws = document.getElementById('workspace');
+        const drawer = document.getElementById('studio-drawer');
+        const drawerBtn = document.getElementById('btn-drawer-toggle');
+        ws.classList.toggle('is-sim-expanded', expanded);
+        expandBtn.classList.toggle('is-active', expanded);
+        expandBtn.textContent = expanded ? '⤢ Réduire' : '⛶ Agrandir';
+        if (expanded) {
+          this._prevDrawerCollapsed = drawer.classList.contains('is-collapsed');
+          drawer.classList.add('is-collapsed');
+          drawerBtn.textContent = '▴';
+        } else if (this._prevDrawerCollapsed === false) {
+          drawer.classList.remove('is-collapsed');
+          drawerBtn.textContent = '▾';
+        }
+        this.scene3D.resize();
+      };
+      expandBtn.addEventListener('click', () => {
+        const isExp = document.getElementById('workspace').classList.contains('is-sim-expanded');
+        setSimExpanded(!isExp);
+      });
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && document.getElementById('workspace').classList.contains('is-sim-expanded')) {
+          setSimExpanded(false);
+        }
+      });
+
       // Toggle Track Editor Mode
       document.getElementById('btn-toggle-editor').addEventListener('click', (e) => {
         const active = !this.scene3D.editorActive;
@@ -1314,6 +1343,48 @@
       };
       bindSplitter('splitter-left', document.getElementById('pane-ide'), false);
       bindSplitter('splitter-right', document.getElementById('pane-gamepad'), true);
+
+      // Horizontal splitter to resize 3D Simulation Viewport vs Bottom Telemetry Drawer
+      const spBottom = document.getElementById('splitter-bottom');
+      const drawerEl = document.getElementById('studio-drawer');
+      const stageEl = document.getElementById('pane-stage');
+      if (spBottom && drawerEl && stageEl) {
+        let activeH = false;
+        let startY = 0;
+        let startH = 0;
+        spBottom.addEventListener('pointerdown', (e) => {
+          activeH = true;
+          startY = e.clientY;
+          drawerEl.classList.remove('is-collapsed');
+          document.getElementById('btn-drawer-toggle').textContent = '▾';
+          startH = drawerEl.getBoundingClientRect().height;
+          spBottom.classList.add('is-dragging');
+          document.body.style.userSelect = 'none';
+          document.querySelectorAll('iframe').forEach(f => (f.style.pointerEvents = 'none'));
+        });
+        window.addEventListener('pointermove', (e) => {
+          if (!activeH) return;
+          const dy = e.clientY - startY;
+          const maxH = Math.max(200, stageEl.getBoundingClientRect().height * 0.65);
+          const newH = Math.max(36, Math.min(maxH, startH - dy));
+          drawerEl.style.height = `${newH}px`;
+          if (newH <= 42) {
+            drawerEl.classList.add('is-collapsed');
+            document.getElementById('btn-drawer-toggle').textContent = '▴';
+          } else {
+            drawerEl.classList.remove('is-collapsed');
+            document.getElementById('btn-drawer-toggle').textContent = '▾';
+          }
+          this.scene3D.resize();
+        });
+        window.addEventListener('pointerup', () => {
+          if (!activeH) return;
+          activeH = false;
+          spBottom.classList.remove('is-dragging');
+          document.body.style.userSelect = '';
+          document.querySelectorAll('iframe').forEach(f => (f.style.pointerEvents = 'auto'));
+        });
+      }
     }
 
     _updateIRZoomCanvas(physics) {
