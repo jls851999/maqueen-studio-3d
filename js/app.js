@@ -103,6 +103,8 @@
       this.radioPacketCount = 0;
       this._autosaveTimer = null;
       this._restoring = false;
+      this._applyingRemoteScene = false;
+      this._customFloorModified = false;
 
       // FPS tracker
       this._fpsFrames = 0;
@@ -155,7 +157,9 @@
         {
           onMicrobitButton: (robotId, button, pressed) => this._on3DButton(robotId, button, pressed),
           onDragRobot: (robotId, wx, wz, shiftKey) => this._onDragRobot(robotId, wx, wz, shiftKey),
-          onRotateRobot: (robotId, deltaAngle) => this._onRotateRobot(robotId, deltaAngle)
+          onRotateRobot: (robotId, deltaAngle) => this._onRotateRobot(robotId, deltaAngle),
+          onSelectObstacle: (obs) => this._updateTinkercadInspector(obs),
+          onObstacleLiveEdit: () => this._broadcastObstaclesLan(false)
         }
       );
 
@@ -217,10 +221,18 @@
       // 4. Radio Packet Monitor Callback
       this.radioBus.onPacketCallback = (entry) => this._appendRadioPacket(entry);
 
-      // 5. Track surface change listener
-      this.trackSurface.onChangeCallback = () => {
+      // 5. Track surface change listener (syncs 3D meshes, autosave, and LAN scene!)
+      this.trackSurface.onChangeCallback = (kind) => {
         if (this.scene3D) this.scene3D.syncObstacles();
         this.scheduleAutosave();
+        if (!this._applyingRemoteScene && !this._restoring && this.multiplayer && this.multiplayer.inArena) {
+          if (kind === 'obstacles') {
+            this.multiplayer.broadcastObstacles(this.trackSurface.obstacles, true);
+          } else if (kind === 'floor') {
+            this._customFloorModified = true;
+            this.multiplayer.broadcastFloor(this.trackSurface.exportFloorForLan());
+          }
+        }
       };
 
       // 6. Automatic Local Network (LAN) Shadow-Micro:bit Arena
@@ -231,6 +243,11 @@
             boards: this.boards.filter(b => !!b.physics),
             running: this.simRunning
           }),
+          getLocalSceneSnapshot: () => ({
+            trackId: this.trackSurface.currentTrackId,
+            obstacles: this.trackSurface.obstacles,
+            customFloorDataUrl: this._customFloorModified ? this.trackSurface.exportFloorForLan() : null
+          }),
           onRemoteRadio: (msg) => {
             this.radioBus.injectExternalPacket(msg.fromName, msg.group, msg.power, msg.packet, msg.peerId);
           },
@@ -240,11 +257,35 @@
           onRemoteTrackChange: (trackId) => {
             const sel = document.getElementById('quick-track-select');
             if (sel && sel.value !== trackId) {
-              sel.value = trackId;
-              this.trackSurface.loadPresetTrack(trackId, this.scene3D.lineWidthMm);
-              this.resetRobotsPosition();
-              this.toast(`Piste LAN synchronisée : ${trackId}`, 'info');
+              this._applyingRemoteScene = true;
+              this._customFloorModified = false;
+              try {
+                sel.value = trackId;
+                this.trackSurface.loadPresetTrack(trackId, this.scene3D.lineWidthMm);
+                this.resetRobotsPosition();
+                this._refreshSelectedObstacleInspector();
+                this.toast(`Piste LAN synchronisée : ${trackId}`, 'info');
+              } finally {
+                this._applyingRemoteScene = false;
+              }
             }
+          },
+          onRemoteObstacles: (obstacles) => {
+            this._applyingRemoteScene = true;
+            try {
+              this.trackSurface.obstacles = Array.isArray(obstacles) ? obstacles : [];
+              if (this.scene3D) this.scene3D.syncObstacles();
+              this._refreshSelectedObstacleInspector();
+            } finally {
+              this._applyingRemoteScene = false;
+            }
+          },
+          onRemoteFloor: (imageDataUrl) => {
+            this._applyingRemoteScene = true;
+            this._customFloorModified = true;
+            this.trackSurface.applyRemoteFloor(imageDataUrl).finally(() => {
+              this._applyingRemoteScene = false;
+            });
           },
           onStatusChange: (st) => this._updateMultiplayerUI(st)
         });
@@ -1334,10 +1375,13 @@
 
       // Quick preset track selector
       document.getElementById('quick-track-select').addEventListener('change', (e) => {
+        this._customFloorModified = false;
         this.trackSurface.loadPresetTrack(e.target.value, this.scene3D.lineWidthMm);
+        this.scene3D.selectObstacle(null);
         this.resetRobotsPosition();
         if (this.multiplayer && this.multiplayer.inArena) {
           this.multiplayer.broadcastTrackPreset(e.target.value);
+          this.multiplayer.broadcastObstacles(this.trackSurface.obstacles, true);
         }
       });
 
@@ -1385,10 +1429,11 @@
       document.getElementById('btn-toggle-editor').addEventListener('click', (e) => {
         const active = !this.scene3D.editorActive;
         this.scene3D.setEditorMode(active);
+        if (!active) this.scene3D.selectObstacle(null);
         e.currentTarget.classList.toggle('btn-active', active);
         document.getElementById('track-editor-bar').classList.toggle('is-visible', active);
         document.getElementById('vp-hint').textContent = active
-          ? 'Mode Éditeur : Dessinez directement sur le sol 3D ou cliquez pour placer des obstacles'
+          ? 'Éditeur 3D (Tinkercad) : Placez des ponts/plateformes · Mode Sélection : glisser = déplacer · Alt = monter/baisser · Shift = pivoter'
           : 'Glisser le robot pour déplacer · Molette/Shift pour pivoter · Cliquer A / B / Logo sur le micro:bit 3D';
       });
 
@@ -1401,6 +1446,9 @@
         });
       });
 
+      // Tinkercad 3D Object Inspector bindings
+      this._bindTinkercadInspector();
+
       const lwSlider = document.getElementById('te-line-width');
       lwSlider.addEventListener('input', () => {
         this.scene3D.lineWidthMm = Number(lwSlider.value);
@@ -1408,9 +1456,15 @@
       });
 
       document.getElementById('te-clear-floor').addEventListener('click', () => {
+        this._customFloorModified = true;
         this.trackSurface.clearFloor();
         this.trackSurface.obstacles = [];
+        this.scene3D.selectObstacle(null);
         this.trackSurface.refreshImageData();
+        if (this.multiplayer && this.multiplayer.inArena) {
+          this.multiplayer.broadcastFloor(this.trackSurface.exportFloorForLan());
+          this.multiplayer.broadcastObstacles([], true);
+        }
       });
 
       const teImgInput = document.getElementById('te-img-input');
@@ -1420,7 +1474,11 @@
         if (!f) return;
         const img = new Image();
         img.onload = () => {
+          this._customFloorModified = true;
           this.trackSurface.importImage(img);
+          if (this.multiplayer && this.multiplayer.inArena) {
+            this.multiplayer.broadcastFloor(this.trackSurface.exportFloorForLan());
+          }
           this.toast('Image piste importée comme texture physique IR !', 'info');
         };
         img.src = URL.createObjectURL(f);
@@ -1439,7 +1497,13 @@
         if (!f) return;
         try {
           await this.trackSurface.importJSON(await f.text());
+          this._customFloorModified = true;
+          this.scene3D.selectObstacle(null);
           this.resetRobotsPosition();
+          if (this.multiplayer && this.multiplayer.inArena) {
+            this.multiplayer.broadcastFloor(this.trackSurface.exportFloorForLan());
+            this.multiplayer.broadcastObstacles(this.trackSurface.obstacles, true);
+          }
           this.toast('Piste JSON chargée avec succès', 'info');
         } catch (err) {
           this.toast('Erreur JSON piste : ' + err.message, 'error');
@@ -1583,6 +1647,185 @@
 
       // Resizable Splitters
       this._initSplitters();
+    }
+
+    _broadcastObstaclesLan(force = false) {
+      if (!this._applyingRemoteScene && !this._restoring && this.multiplayer && this.multiplayer.inArena) {
+        this.multiplayer.broadcastObstacles(this.trackSurface.obstacles, force);
+      }
+    }
+
+    _getSelectedObstacle() {
+      const id = this.scene3D ? this.scene3D.selectedObstacleId : null;
+      if (!id) return null;
+      return this.trackSurface.obstacles.find(o => o.id === id) || null;
+    }
+
+    _refreshSelectedObstacleInspector() {
+      const obs = this._getSelectedObstacle();
+      this._updateTinkercadInspector(obs);
+    }
+
+    _updateTinkercadInspector(obs) {
+      const panel = document.getElementById('tinkercad-inspector');
+      if (!panel) return;
+      if (!obs) {
+        panel.classList.remove('is-visible');
+        return;
+      }
+      panel.classList.add('is-visible');
+
+      const TYPE_LABELS = {
+        bridge: '🌉 Pont 3D',
+        platform: '▬ Plateforme',
+        ramp: '◢ Rampe 3D',
+        prism: '▲ Prisme 3D',
+        box: '■ Cube / Mur',
+        cone: '▲ Plot',
+        cylinder: '● Cylindre'
+      };
+      const titleEl = document.getElementById('tc-obj-title');
+      if (titleEl) titleEl.textContent = TYPE_LABELS[obs.type] || 'Objet 3D';
+
+      const yCm = Math.round(((obs.y || 0) * 100) * 2) / 2;
+      const slY = document.getElementById('tc-sl-y');
+      const valY = document.getElementById('tc-val-y');
+      if (slY) slY.value = yCm;
+      if (valY) valY.textContent = `${yCm.toFixed(1)} cm`;
+
+      const isRound = (obs.type === 'cone' || obs.type === 'cylinder');
+      const wCm = Math.round((isRound ? (obs.radius || 0.05) * 200 : (obs.w || 0.24) * 100));
+      const dCm = Math.round((isRound ? (obs.radius || 0.05) * 200 : (obs.d || 0.32) * 100));
+      const hCm = Math.round(((obs.h || 0.05) * 100) * 2) / 2;
+
+      const slW = document.getElementById('tc-sl-w');
+      const slD = document.getElementById('tc-sl-d');
+      const slH = document.getElementById('tc-sl-h');
+      if (slW) slW.value = wCm;
+      if (slD) { slD.value = dCm; slD.disabled = isRound; }
+      if (slH) slH.value = hCm;
+      const valW = document.getElementById('tc-val-w');
+      const valD = document.getElementById('tc-val-d');
+      const valH = document.getElementById('tc-val-h');
+      if (valW) valW.textContent = `${wCm}cm`;
+      if (valD) valD.textContent = isRound ? '—' : `${dCm}cm`;
+      if (valH) valH.textContent = `${hCm}cm`;
+
+      let deg = Math.round(((obs.rot || 0) * 180) / Math.PI);
+      while (deg > 180) deg -= 360;
+      while (deg < -180) deg += 360;
+      const slRot = document.getElementById('tc-sl-rot');
+      const valRot = document.getElementById('tc-val-rot');
+      if (slRot) slRot.value = deg;
+      if (valRot) valRot.textContent = `${deg}°`;
+
+      const curCol = (obs.color || '').toLowerCase();
+      document.querySelectorAll('#tc-swatches .tc-swatch').forEach(sw => {
+        sw.classList.toggle('is-active', (sw.dataset.color || '').toLowerCase() === curCol);
+      });
+    }
+
+    _bindTinkercadInspector() {
+      const applyEdit = (mutator, forceLan = false) => {
+        const obs = this._getSelectedObstacle();
+        if (!obs) return;
+        mutator(obs);
+        this.scene3D.syncObstacles();
+        this._updateTinkercadInspector(obs);
+        this.scheduleAutosave();
+        this._broadcastObstaclesLan(forceLan);
+      };
+
+      const slY = document.getElementById('tc-sl-y');
+      if (slY) {
+        slY.addEventListener('input', () => applyEdit(o => { o.y = Number(slY.value) / 100; }, false));
+        slY.addEventListener('change', () => this._broadcastObstaclesLan(true));
+      }
+      const btnYDown = document.getElementById('tc-y-down');
+      if (btnYDown) {
+        btnYDown.addEventListener('click', () => applyEdit(o => { o.y = Math.max(0, Math.round(((o.y || 0) - 0.01) * 200) / 200); }, true));
+      }
+      const btnYUp = document.getElementById('tc-y-up');
+      if (btnYUp) {
+        btnYUp.addEventListener('click', () => applyEdit(o => { o.y = Math.min(0.25, Math.round(((o.y || 0) + 0.01) * 200) / 200); }, true));
+      }
+
+      const slW = document.getElementById('tc-sl-w');
+      if (slW) {
+        slW.addEventListener('input', () => applyEdit(o => {
+          const m = Number(slW.value) / 100;
+          if (o.type === 'cone' || o.type === 'cylinder') o.radius = m * 0.5;
+          else o.w = m;
+        }, false));
+        slW.addEventListener('change', () => this._broadcastObstaclesLan(true));
+      }
+
+      const slD = document.getElementById('tc-sl-d');
+      if (slD) {
+        slD.addEventListener('input', () => applyEdit(o => {
+          if (o.type !== 'cone' && o.type !== 'cylinder') o.d = Number(slD.value) / 100;
+        }, false));
+        slD.addEventListener('change', () => this._broadcastObstaclesLan(true));
+      }
+
+      const slH = document.getElementById('tc-sl-h');
+      if (slH) {
+        slH.addEventListener('input', () => applyEdit(o => { o.h = Number(slH.value) / 100; }, false));
+        slH.addEventListener('change', () => this._broadcastObstaclesLan(true));
+      }
+
+      const slRot = document.getElementById('tc-sl-rot');
+      if (slRot) {
+        slRot.addEventListener('input', () => applyEdit(o => { o.rot = (Number(slRot.value) * Math.PI) / 180; }, false));
+        slRot.addEventListener('change', () => this._broadcastObstaclesLan(true));
+      }
+      const btnRotL = document.getElementById('tc-rot-left');
+      if (btnRotL) {
+        btnRotL.addEventListener('click', () => applyEdit(o => { o.rot = (o.rot || 0) - Math.PI / 4; }, true));
+      }
+      const btnRotR = document.getElementById('tc-rot-right');
+      if (btnRotR) {
+        btnRotR.addEventListener('click', () => applyEdit(o => { o.rot = (o.rot || 0) + Math.PI / 4; }, true));
+      }
+
+      document.querySelectorAll('#tc-swatches .tc-swatch').forEach(sw => {
+        sw.addEventListener('click', () => applyEdit(o => { o.color = sw.dataset.color; }, true));
+      });
+
+      const btnDup = document.getElementById('tc-dup');
+      if (btnDup) {
+        btnDup.addEventListener('click', () => {
+          const obs = this._getSelectedObstacle();
+          if (!obs) return;
+          const copy = Object.assign({}, obs, {
+            id: 'obs_' + Math.random().toString(36).slice(2, 8),
+            x: Math.max(-0.9, Math.min(0.9, (obs.x || 0) + 0.12)),
+            z: Math.max(-0.9, Math.min(0.9, (obs.z || 0) + 0.12))
+          });
+          this.trackSurface.obstacles.push(copy);
+          this.scene3D.syncObstacles();
+          this.scene3D.selectObstacle(copy.id);
+          this.scheduleAutosave();
+          this._broadcastObstaclesLan(true);
+        });
+      }
+
+      const btnDel = document.getElementById('tc-del');
+      if (btnDel) {
+        btnDel.addEventListener('click', () => {
+          const obs = this._getSelectedObstacle();
+          if (!obs) return;
+          this.trackSurface.removeObstacle(obs.id);
+          this.scene3D.selectObstacle(null);
+        });
+      }
+
+      const btnClose = document.getElementById('tc-close');
+      if (btnClose) {
+        btnClose.addEventListener('click', () => {
+          this.scene3D.selectObstacle(null);
+        });
+      }
     }
 
     _initSplitters() {

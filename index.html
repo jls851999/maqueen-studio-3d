@@ -64,7 +64,7 @@
   </script>
 
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310b981'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='14' fill='%23052e1e'%3EMQ%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="css/studio.css?v=20261222g" />
+  <link rel="stylesheet" href="css/studio.css?v=20261222h" />
 </head>
 <body>
   <noscript>
@@ -238,9 +238,11 @@
               <button type="button" data-tool="box" class="btn-sm">+ Cube</button>
               <button type="button" data-tool="wall" class="btn-sm">+ Mur</button>
               <button type="button" data-tool="cone" class="btn-sm">+ Plot</button>
-              <button type="button" data-tool="ramp" class="btn-sm" title="Rampe 3D (glisser avec Shift en mode Déplacer pour orienter)">◢ Rampe</button>
-              <button type="button" data-tool="prism" class="btn-sm" title="Prisme triangulaire 3D / pont (glisser avec Shift en mode Déplacer pour orienter)">▲ Prisme</button>
-              <button type="button" data-tool="move_obs" class="btn-sm" title="Déplacer un obstacle (maintenir Shift pour pivoter)">✥ Déplacer</button>
+              <button type="button" data-tool="ramp" class="btn-sm" title="Rampe 3D inclinée">◢ Rampe</button>
+              <button type="button" data-tool="prism" class="btn-sm" title="Prisme triangulaire 3D / dos d'âne">▲ Prisme</button>
+              <button type="button" data-tool="bridge" class="btn-sm" title="Pont 3D à deux rampes + plateau">🌉 Pont</button>
+              <button type="button" data-tool="platform" class="btn-sm" title="Plateforme flottante en l'air (ajustable en hauteur Y)">▬ Plateforme</button>
+              <button type="button" data-tool="move_obs" class="btn-sm" title="Sélectionner / Déplacer un objet (Alt = monter/baisser · Shift = pivoter)">✥ Sélection</button>
               <button type="button" data-tool="delete_obs" class="btn-sm btn-danger">🗑 Suppr.</button>
             </div>
             <div class="te-section">
@@ -250,6 +252,68 @@
               <button type="button" id="te-export-json" class="btn-sm">⬇ JSON</button>
               <button type="button" id="te-import-json" class="btn-sm">⬆ JSON</button>
               <input id="te-json-input" type="file" accept=".json" style="display:none" />
+            </div>
+          </div>
+
+          <!-- Tinkercad-style 3D Object Inspector -->
+          <div class="tc-inspector" id="tinkercad-inspector">
+            <div class="tc-header">
+              <span class="tc-title" id="tc-obj-title">Objet 3D</span>
+              <button type="button" class="tc-close" id="tc-close" title="Fermer l'inspecteur">✕</button>
+            </div>
+
+            <div class="tc-row">
+              <div class="tc-row-head">
+                <span>↕ Hauteur (Y)</span>
+                <strong id="tc-val-y">0.0 cm</strong>
+              </div>
+              <div class="tc-slider-line">
+                <button type="button" class="tc-mini-btn" id="tc-y-down" title="Descendre de 1 cm">-1</button>
+                <input id="tc-sl-y" type="range" min="0" max="25" step="0.5" value="0" />
+                <button type="button" class="tc-mini-btn" id="tc-y-up" title="Monter de 1 cm">+1</button>
+              </div>
+            </div>
+
+            <div class="tc-grid-3" id="tc-dims-box">
+              <div class="tc-dim-box">
+                <label><span>Larg.</span><span id="tc-val-w">24</span></label>
+                <input id="tc-sl-w" type="range" min="4" max="80" step="1" value="24" />
+              </div>
+              <div class="tc-dim-box">
+                <label><span>Prof.</span><span id="tc-val-d">32</span></label>
+                <input id="tc-sl-d" type="range" min="4" max="90" step="1" value="32" />
+              </div>
+              <div class="tc-dim-box">
+                <label><span>Haut.</span><span id="tc-val-h">5</span></label>
+                <input id="tc-sl-h" type="range" min="1" max="25" step="0.5" value="5" />
+              </div>
+            </div>
+
+            <div class="tc-row">
+              <div class="tc-row-head">
+                <span>↻ Rotation</span>
+                <strong id="tc-val-rot">0°</strong>
+              </div>
+              <div class="tc-slider-line">
+                <button type="button" class="tc-mini-btn" id="tc-rot-left">-45°</button>
+                <input id="tc-sl-rot" type="range" min="-180" max="180" step="5" value="0" />
+                <button type="button" class="tc-mini-btn" id="tc-rot-right">+45°</button>
+              </div>
+            </div>
+
+            <div class="tc-swatches" id="tc-swatches">
+              <button type="button" class="tc-swatch" data-color="#10b981" style="background:#10b981" title="Émeraude"></button>
+              <button type="button" class="tc-swatch" data-color="#3b82f6" style="background:#3b82f6" title="Bleu"></button>
+              <button type="button" class="tc-swatch" data-color="#06b6d4" style="background:#06b6d4" title="Cyan"></button>
+              <button type="button" class="tc-swatch" data-color="#8b5cf6" style="background:#8b5cf6" title="Violet"></button>
+              <button type="button" class="tc-swatch" data-color="#f97316" style="background:#f97316" title="Orange"></button>
+              <button type="button" class="tc-swatch" data-color="#ef4444" style="background:#ef4444" title="Rouge"></button>
+              <button type="button" class="tc-swatch" data-color="#475569" style="background:#475569" title="Ardoise"></button>
+            </div>
+
+            <div class="tc-actions">
+              <button type="button" class="btn-sm" id="tc-dup" title="Dupliquer cet objet">⧉ Dupliquer</button>
+              <button type="button" class="btn-sm btn-danger" id="tc-del" title="Supprimer cet objet">🗑 Suppr.</button>
             </div>
           </div>
 
@@ -456,16 +520,16 @@
   <script src="vendor/lzma_worker-min.js"></script>
 
   <!-- Simulator Modules -->
-  <script src="js/audio.js?v=20261222g"></script>
-  <script src="js/hex-codec.js?v=20261222g"></script>
-  <script src="js/physics.js?v=20261222g"></script>
-  <script src="js/track-editor.js?v=20261222g"></script>
-  <script src="js/scene3d.js?v=20261222g"></script>
-  <script src="js/runtime.js?v=20261222g"></script>
-  <script src="js/makecode-bridge.js?v=20261222g"></script>
-  <script src="js/gamepad-ui.js?v=20261222g"></script>
-  <script src="js/multiplayer.js?v=20261222g"></script>
-  <script src="js/presets.js?v=20261222g"></script>
-  <script src="js/app.js?v=20261222g"></script>
+  <script src="js/audio.js?v=20261222h"></script>
+  <script src="js/hex-codec.js?v=20261222h"></script>
+  <script src="js/physics.js?v=20261222h"></script>
+  <script src="js/track-editor.js?v=20261222h"></script>
+  <script src="js/scene3d.js?v=20261222h"></script>
+  <script src="js/runtime.js?v=20261222h"></script>
+  <script src="js/makecode-bridge.js?v=20261222h"></script>
+  <script src="js/gamepad-ui.js?v=20261222h"></script>
+  <script src="js/multiplayer.js?v=20261222h"></script>
+  <script src="js/presets.js?v=20261222h"></script>
+  <script src="js/app.js?v=20261222h"></script>
 </body>
 </html>

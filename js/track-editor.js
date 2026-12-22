@@ -331,26 +331,54 @@
       const id = 'obs_' + Math.random().toString(36).slice(2, 8);
       let obs;
       if (type === 'wall') {
-        obs = { id, type: 'box', x, z, w: 0.28, d: 0.05, h: 0.11, rot: 0, color: '#475569' };
+        obs = { id, type: 'box', x, y: 0, z, w: 0.28, d: 0.05, h: 0.11, rot: 0, color: '#475569' };
       } else if (type === 'cone') {
-        obs = { id, type: 'cone', x, z, radius: 0.048, h: 0.12, color: '#f97316' };
+        obs = { id, type: 'cone', x, y: 0, z, radius: 0.048, h: 0.12, color: '#f97316' };
       } else if (type === 'cylinder') {
-        obs = { id, type: 'cylinder', x, z, radius: 0.055, h: 0.11, color: '#eab308' };
+        obs = { id, type: 'cylinder', x, y: 0, z, radius: 0.055, h: 0.11, color: '#eab308' };
       } else if (type === 'ramp') {
-        obs = { id, type: 'ramp', x, z, w: 0.24, d: 0.34, h: 0.050, rot: 0, color: '#06b6d4' };
+        obs = { id, type: 'ramp', x, y: 0, z, w: 0.24, d: 0.34, h: 0.050, rot: 0, color: '#06b6d4' };
       } else if (type === 'prism') {
-        obs = { id, type: 'prism', x, z, w: 0.24, d: 0.38, h: 0.042, rot: 0, color: '#8b5cf6' };
+        obs = { id, type: 'prism', x, y: 0, z, w: 0.24, d: 0.38, h: 0.042, rot: 0, color: '#8b5cf6' };
+      } else if (type === 'bridge') {
+        obs = { id, type: 'bridge', x, y: 0, z, w: 0.24, d: 0.62, h: 0.055, rot: 0, color: '#10b981' };
+      } else if (type === 'platform') {
+        obs = { id, type: 'platform', x, y: 0.050, z, w: 0.32, d: 0.32, h: 0.014, rot: 0, color: '#3b82f6' };
       } else {
-        obs = { id, type: 'box', x, z, w: 0.10, d: 0.10, h: 0.10, rot: 0, color: '#ea580c' };
+        obs = { id, type: 'box', x, y: 0, z, w: 0.10, d: 0.10, h: 0.10, rot: 0, color: '#ea580c' };
       }
       this.obstacles.push(obs);
-      if (this.onChangeCallback) this.onChangeCallback();
+      if (this.onChangeCallback) this.onChangeCallback('obstacles');
       return obs;
     }
 
     removeObstacle(id) {
       this.obstacles = this.obstacles.filter(o => o.id !== id);
-      if (this.onChangeCallback) this.onChangeCallback();
+      if (this.onChangeCallback) this.onChangeCallback('obstacles');
+    }
+
+    exportFloorForLan() {
+      const tmp = document.createElement('canvas');
+      tmp.width = 512;
+      tmp.height = 512;
+      const tctx = tmp.getContext('2d');
+      tctx.drawImage(this.canvas, 0, 0, 512, 512);
+      return tmp.toDataURL('image/png');
+    }
+
+    applyRemoteFloor(dataUrl) {
+      return new Promise((resolve) => {
+        if (!dataUrl) return resolve();
+        const img = new Image();
+        img.onload = () => {
+          this.ctx.drawImage(img, 0, 0, this.size, this.size);
+          this.imageData = this.ctx.getImageData(0, 0, this.size, this.size).data;
+          this.dirty = true;
+          resolve();
+        };
+        img.onerror = () => resolve();
+        img.src = dataUrl;
+      });
     }
 
     exportJSON() {

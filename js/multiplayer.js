@@ -317,10 +317,13 @@
       // Callbacks
       this.radioBus = callbacks.radioBus || null;
       this.getLocalShadowSnapshot = callbacks.getLocalShadowSnapshot || null;
+      this.getLocalSceneSnapshot = callbacks.getLocalSceneSnapshot || null;
       this.onRemoteRadio = callbacks.onRemoteRadio || null;
       this.onStatusChange = callbacks.onStatusChange || null;
       this.onRemoteRobotRemoved = callbacks.onRemoteRobotRemoved || null;
       this.onRemoteTrackChange = callbacks.onRemoteTrackChange || null;
+      this.onRemoteObstacles = callbacks.onRemoteObstacles || null;
+      this.onRemoteFloor = callbacks.onRemoteFloor || null;
       this.onRemoteHit = callbacks.onRemoteHit || null;
 
       // Direct local Wi-Fi WebRTC P2P DataChannels (zero copy-paste, signaled automatically via MQTT)
@@ -329,6 +332,7 @@
 
       this._lastBroadcastMs = 0;
       this._lastMqttPoseMs = 0;
+      this._lastObsBroadcastMs = 0;
       this._lastRadioSig = '';
       this._lastRadioMs = 0;
       this._localColErr = new Map();
@@ -978,6 +982,34 @@
     }
 
     /**
+     * Broadcast 3D obstacles (boxes, walls, ramps, prisms, bridges, floating platforms)
+     * so all players in the LAN Arena share the exact same 3D world in real time.
+     */
+    broadcastObstacles(obstacles, force = false) {
+      if (!this.inArena) return;
+      const now = performance.now();
+      if (!force && now - this._lastObsBroadcastMs < 85) return;
+      this._lastObsBroadcastMs = now;
+      this._sendArena({
+        type: 'obstacles',
+        peerId: this.peerId,
+        obstacles: Array.isArray(obstacles) ? obstacles : []
+      }, false);
+    }
+
+    /**
+     * Broadcast custom drawn/imported floor texture (compact 512x512 PNG) across LAN.
+     */
+    broadcastFloor(imageDataUrl) {
+      if (!this.inArena || !imageDataUrl) return;
+      this._sendArena({
+        type: 'floor',
+        peerId: this.peerId,
+        imageDataUrl
+      }, false);
+    }
+
+    /**
      * Compute a deterministic non-overlapping spawn slot index (0, 1, 2...)
      * among all peers currently in the LAN Arena.
      */
@@ -1055,6 +1087,21 @@
           const snap = this.getLocalShadowSnapshot();
           if (snap) this.broadcastShadowSync(snap.boards, snap.running, 'sync');
         }
+        // Arena Host also syncs current 3D scene (track, obstacles, custom floor) to the newcomer!
+        if (this.isArenaHost() && this.getLocalSceneSnapshot) {
+          const scene = this.getLocalSceneSnapshot();
+          if (scene) {
+            if (scene.trackId && scene.trackId !== 'custom') {
+              this.broadcastTrackPreset(scene.trackId);
+            }
+            if (scene.customFloorDataUrl) {
+              this.broadcastFloor(scene.customFloorDataUrl);
+            }
+            if (Array.isArray(scene.obstacles) && scene.obstacles.length > 0) {
+              this.broadcastObstacles(scene.obstacles, true);
+            }
+          }
+        }
         this._notifyStatus();
         return;
       }
@@ -1070,6 +1117,16 @@
 
       if (msg.type === 'track' && msg.trackId && this.onRemoteTrackChange) {
         this.onRemoteTrackChange(msg.trackId);
+        return;
+      }
+
+      if (msg.type === 'obstacles' && Array.isArray(msg.obstacles) && this.onRemoteObstacles) {
+        this.onRemoteObstacles(msg.obstacles);
+        return;
+      }
+
+      if (msg.type === 'floor' && typeof msg.imageDataUrl === 'string' && this.onRemoteFloor) {
+        this.onRemoteFloor(msg.imageDataUrl);
         return;
       }
 

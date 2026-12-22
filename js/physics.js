@@ -188,17 +188,20 @@
     }
 
     /**
-     * Sample the 3D drivable surface height & normal at world (x, z) across all ramps & prisms.
+     * Sample the 3D drivable surface height & normal at world (x, z) across all ramps, prisms, bridges & platforms.
+     * Supports elevated objects (`obs.y`) and driving underneath floating platforms!
      */
-    sampleSurfaceHeight(x, z, obstacles) {
+    sampleSurfaceHeight(x, z, obstacles, currentY = null) {
       let bestH = 0;
       let bestNx = 0, bestNy = 1, bestNz = 0;
       if (!obstacles || !obstacles.length) {
         return { height: 0, nx: 0, ny: 1, nz: 0 };
       }
+      const refY = currentY !== null ? currentY : (this.y || 0);
+
       for (let i = 0; i < obstacles.length; i++) {
         const obs = obstacles[i];
-        if (obs.type !== 'ramp' && obs.type !== 'prism') continue;
+        if (obs.type !== 'ramp' && obs.type !== 'prism' && obs.type !== 'bridge' && obs.type !== 'platform') continue;
         const rot = obs.rot || 0;
         const cosR = Math.cos(-rot);
         const sinR = Math.sin(-rot);
@@ -207,34 +210,59 @@
         const lx = relX * cosR - relZ * sinR;
         const lz = relX * sinR + relZ * cosR;
 
-        const hx = (obs.w || 0.22) * 0.5;
-        const hz = (obs.d || 0.28) * 0.5;
-        const h = obs.h || 0.055;
+        const hx = (obs.w || 0.24) * 0.5;
+        const hz = (obs.d || 0.30) * 0.5;
+        const h = obs.h || 0.05;
+        const baseY = obs.y || 0;
         if (Math.abs(lx) > hx + 0.025 || Math.abs(lz) > hz + 0.025) continue;
 
         const clampedZ = Math.max(-hz, Math.min(hz, lz));
         let surfH = 0;
         let lnx = 0, lny = 1, lnz = 0;
 
-        if (obs.type === 'ramp') {
-          // Slopes linearly from 0 at lz = -hz up to h at lz = +hz
+        if (obs.type === 'platform') {
+          // Flat elevated 3D platform: top surface at baseY + h
+          surfH = baseY + h;
+          lny = 1; lnz = 0;
+        } else if (obs.type === 'bridge') {
+          // 3D Bridge: entry ramp (-hz..-hz*0.45), flat deck (-hz*0.45..+hz*0.45), exit ramp (+hz*0.45..+hz)
+          const deckHalf = hz * 0.45;
+          const rampLen = hz - deckHalf;
+          if (Math.abs(clampedZ) <= deckHalf) {
+            surfH = baseY + h;
+            lny = 1; lnz = 0;
+          } else if (clampedZ < -deckHalf) {
+            const u = Math.max(0, (clampedZ + hz) / rampLen);
+            surfH = baseY + u * h;
+            const slope = h / rampLen;
+            const invLen = 1 / Math.hypot(1, slope);
+            lny = invLen; lnz = -slope * invLen;
+          } else {
+            const u = Math.max(0, (hz - clampedZ) / rampLen);
+            surfH = baseY + u * h;
+            const slope = h / rampLen;
+            const invLen = 1 / Math.hypot(1, slope);
+            lny = invLen; lnz = slope * invLen;
+          }
+        } else if (obs.type === 'ramp') {
           const u = (clampedZ + hz) / (2 * hz);
-          surfH = u * h;
+          surfH = baseY + u * h;
           const slope = h / (2 * hz);
           const invLen = 1 / Math.hypot(1, slope);
           lny = invLen;
           lnz = -slope * invLen;
         } else {
-          // Symmetric triangular prism: 0 at -hz -> h at 0 -> 0 at +hz
+          // Symmetric triangular prism
           const u = 1 - Math.abs(clampedZ) / hz;
-          surfH = Math.max(0, u * h);
+          surfH = baseY + Math.max(0, u * h);
           const slope = h / hz;
           const invLen = 1 / Math.hypot(1, slope);
           lny = invLen;
           lnz = (clampedZ <= 0 ? -slope : slope) * invLen;
         }
 
-        if (surfH > bestH) {
+        // Only stand on surfaces reachable from our current height (allows driving UNDERNEATH floating platforms!)
+        if (surfH > bestH && surfH <= refY + 0.032) {
           bestH = surfH;
           const cosW = Math.cos(rot);
           const sinW = Math.sin(rot);
@@ -764,8 +792,13 @@
       for (let i = 0; i < obstacles.length; i++) {
         const obs = obstacles[i];
 
-        // 3D Prisms are drivable from both sloped faces!
-        if (obs.type === 'prism') continue;
+        // 3D Prisms, Bridges, and Platforms are drivable surfaces (over or underneath!)
+        if (obs.type === 'prism' || obs.type === 'bridge' || obs.type === 'platform') continue;
+
+        // Skip solid obstacles floating clearly above the robot, or below a robot driving on an upper level
+        const obsBaseY = obs.y || 0;
+        const obsTopY = obsBaseY + (obs.h || 0.10);
+        if (obsBaseY > (this.y || 0) + 0.072 || (this.y || 0) > obsTopY - 0.008) continue;
 
         // 3D Ramps are drivable from the slope side; only the steep back vertical wall blocks when low
         if (obs.type === 'ramp') {
@@ -776,10 +809,10 @@
           const relZ = this.z - obs.z;
           const lx = relX * cosR - relZ * sinR;
           const lz = relX * sinR + relZ * cosR;
-          const hx = (obs.w || 0.22) * 0.5;
-          const hz = (obs.d || 0.28) * 0.5;
-          const h = obs.h || 0.055;
-          if (Math.abs(lx) < hx + robotRadius * 0.6 && lz > hz - 0.01 && lz < hz + robotRadius && this.y < h - 0.018) {
+          const hx = (obs.w || 0.24) * 0.5;
+          const hz = (obs.d || 0.34) * 0.5;
+          const h = obs.h || 0.050;
+          if (Math.abs(lx) < hx + robotRadius * 0.6 && lz > hz - 0.01 && lz < hz + robotRadius && (this.y || 0) < obsBaseY + h - 0.018) {
             const pen = (hz + robotRadius) - lz;
             const cosW = Math.cos(rot);
             const sinW = Math.sin(rot);

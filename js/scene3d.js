@@ -692,6 +692,29 @@
       this.robotModels.delete(robotId);
     }
 
+    selectObstacle(obstacleId) {
+      this.selectedObstacleId = obstacleId || null;
+      this._updateSelectionHelper();
+      if (this.callbacks.onSelectObstacle) {
+        const obs = this.selectedObstacleId
+          ? this.trackSurface.obstacles.find(o => o.id === this.selectedObstacleId) || null
+          : null;
+        this.callbacks.onSelectObstacle(obs);
+      }
+    }
+
+    _updateSelectionHelper() {
+      if (this._selectionHelper) {
+        this.scene.remove(this._selectionHelper);
+        this._selectionHelper = null;
+      }
+      if (!this.selectedObstacleId) return;
+      const mesh = this.obstacleMeshes.get(this.selectedObstacleId);
+      if (!mesh) return;
+      this._selectionHelper = new THREE.BoxHelper(mesh, 0x22d3ee);
+      this.scene.add(this._selectionHelper);
+    }
+
     syncObstacles() {
       // Remove stale obstacle meshes
       const activeIds = new Set(this.trackSurface.obstacles.map(o => o.id));
@@ -699,12 +722,22 @@
         if (!activeIds.has(id)) {
           this.scene.remove(mesh);
           this.obstacleMeshes.delete(id);
+          if (this.selectedObstacleId === id) {
+            this.selectedObstacleId = null;
+            if (this.callbacks.onSelectObstacle) this.callbacks.onSelectObstacle(null);
+          }
         }
       }
 
-      // Add or update obstacles
+      // Add or update obstacles (rebuild geometry live if dimensions/color changed in Tinkercad inspector!)
       for (const obs of this.trackSurface.obstacles) {
+        const sig = `${obs.type}|${obs.w || ''}|${obs.d || ''}|${obs.h || ''}|${obs.radius || ''}|${obs.color || ''}`;
         let mesh = this.obstacleMeshes.get(obs.id);
+        if (mesh && mesh.userData.sig !== sig) {
+          this.scene.remove(mesh);
+          this.obstacleMeshes.delete(obs.id);
+          mesh = null;
+        }
         if (!mesh) {
           let geo;
           if (obs.type === 'cylinder') {
@@ -713,8 +746,8 @@
             geo = new THREE.ConeGeometry(obs.radius || 0.05, obs.h || 0.12, 24);
           } else if (obs.type === 'ramp') {
             const w = obs.w || 0.24;
-            const hz = (obs.d || 0.30) * 0.5;
-            const h = obs.h || 0.065;
+            const hz = (obs.d || 0.34) * 0.5;
+            const h = obs.h || 0.050;
             const shape = new THREE.Shape();
             shape.moveTo(-hz, 0);
             shape.lineTo(hz, 0);
@@ -726,8 +759,8 @@
             geo.computeVertexNormals();
           } else if (obs.type === 'prism') {
             const w = obs.w || 0.24;
-            const hz = (obs.d || 0.34) * 0.5;
-            const h = obs.h || 0.058;
+            const hz = (obs.d || 0.38) * 0.5;
+            const h = obs.h || 0.042;
             const shape = new THREE.Shape();
             shape.moveTo(-hz, 0);
             shape.lineTo(hz, 0);
@@ -737,25 +770,53 @@
             geo.translate(0, 0, -w * 0.5);
             geo.rotateY(-Math.PI / 2);
             geo.computeVertexNormals();
+          } else if (obs.type === 'bridge') {
+            // 3D Arch Bridge: entry ramp -> flat elevated deck -> exit ramp (matching physics.js!)
+            const w = obs.w || 0.24;
+            const hz = (obs.d || 0.62) * 0.5;
+            const deckHalf = hz * 0.45;
+            const h = obs.h || 0.055;
+            const deckThick = Math.min(0.014, h * 0.35);
+            const shape = new THREE.Shape();
+            shape.moveTo(-hz, 0);
+            shape.lineTo(-deckHalf, h);
+            shape.lineTo(deckHalf, h);
+            shape.lineTo(hz, 0);
+            shape.lineTo(hz - 0.04, 0);
+            shape.lineTo(deckHalf, Math.max(0, h - deckThick));
+            shape.lineTo(-deckHalf, Math.max(0, h - deckThick));
+            shape.lineTo(-hz + 0.04, 0);
+            shape.closePath();
+            geo = new THREE.ExtrudeGeometry(shape, { depth: w, bevelEnabled: false });
+            geo.translate(0, 0, -w * 0.5);
+            geo.rotateY(-Math.PI / 2);
+            geo.computeVertexNormals();
+          } else if (obs.type === 'platform') {
+            geo = new THREE.BoxGeometry(obs.w || 0.32, obs.h || 0.014, obs.d || 0.32);
           } else {
             geo = new THREE.BoxGeometry(obs.w || 0.10, obs.h || 0.10, obs.d || 0.10);
           }
+          const isDrivable = (obs.type === 'ramp' || obs.type === 'prism' || obs.type === 'bridge' || obs.type === 'platform');
           const mat = new THREE.MeshStandardMaterial({
             color: obs.color || '#ea580c',
-            roughness: (obs.type === 'ramp' || obs.type === 'prism') ? 0.55 : 0.42,
+            roughness: isDrivable ? 0.52 : 0.42,
             metalness: 0.14
           });
           mesh = new THREE.Mesh(geo, mat);
           mesh.castShadow = true;
           mesh.receiveShadow = true;
-          mesh.userData = { type: 'obstacle', obstacleId: obs.id };
+          mesh.userData = { type: 'obstacle', obstacleId: obs.id, sig };
           this.scene.add(mesh);
           this.obstacleMeshes.set(obs.id, mesh);
         }
-        const baseY = (obs.type === 'ramp' || obs.type === 'prism') ? 0 : (obs.h || 0.10) * 0.5;
+        const elevY = obs.y || 0;
+        const baseY = (obs.type === 'ramp' || obs.type === 'prism' || obs.type === 'bridge')
+          ? elevY
+          : elevY + (obs.h || 0.10) * 0.5;
         mesh.position.set(obs.x, baseY, obs.z);
         mesh.rotation.y = obs.rot || 0;
       }
+      this._updateSelectionHelper();
     }
 
     clearTrail() {
@@ -868,9 +929,10 @@
               this.bezierPoints = [];
               this.previewLine.visible = false;
             }
-          } else if (this.editorTool === 'box' || this.editorTool === 'wall' || this.editorTool === 'cone' || this.editorTool === 'ramp' || this.editorTool === 'prism') {
-            this.trackSurface.addObstacle(this.editorTool, pt.x, pt.z);
+          } else if (this.editorTool === 'box' || this.editorTool === 'wall' || this.editorTool === 'cone' || this.editorTool === 'ramp' || this.editorTool === 'prism' || this.editorTool === 'bridge' || this.editorTool === 'platform') {
+            const added = this.trackSurface.addObstacle(this.editorTool, pt.x, pt.z);
             this.syncObstacles();
+            this.selectObstacle(added.id);
           } else if (this.editorTool === 'move_obs' || this.editorTool === 'delete_obs') {
             const obsHits = this.raycaster.intersectObjects(Array.from(this.obstacleMeshes.values()), false);
             if (obsHits.length) {
@@ -880,8 +942,14 @@
                 this.syncObstacles();
               } else {
                 this.draggingObstacleId = id;
+                this._dragStartClientY = e.clientY;
+                const found = this.trackSurface.obstacles.find(o => o.id === id);
+                this._dragStartObsY = found ? (found.y || 0) : 0;
+                this.selectObstacle(id);
                 this.controls.enabled = false;
               }
+            } else if (this.editorTool === 'move_obs') {
+              this.selectObstacle(null);
             }
           }
           return;
@@ -931,13 +999,18 @@
           } else if (this.draggingObstacleId) {
             const obs = this.trackSurface.obstacles.find(o => o.id === this.draggingObstacleId);
             if (obs) {
-              if (e.shiftKey) {
+              if (e.altKey) {
+                const dyPx = (this._dragStartClientY || e.clientY) - e.clientY;
+                obs.y = Math.max(0, Math.min(0.28, Math.round(((this._dragStartObsY || 0) + dyPx * 0.0012) * 200) / 200));
+              } else if (e.shiftKey) {
                 obs.rot = Math.atan2(pt.x - obs.x, pt.z - obs.z);
               } else {
                 obs.x = Math.max(-0.92, Math.min(0.92, pt.x));
                 obs.z = Math.max(-0.92, Math.min(0.92, pt.z));
               }
               this.syncObstacles();
+              if (this.callbacks.onSelectObstacle) this.callbacks.onSelectObstacle(obs);
+              if (this.callbacks.onObstacleLiveEdit) this.callbacks.onObstacleLiveEdit();
             }
           }
           return;
@@ -980,8 +1053,13 @@
           this.draggingRobotId = null;
           dom.style.cursor = '';
         }
+        const wasObsDrag = !!this.draggingObstacleId;
+        const wasDrawing = !!this.isDrawing;
         this.draggingObstacleId = null;
         this.isDrawing = false;
+        if ((wasObsDrag || wasDrawing) && this.trackSurface.onChangeCallback) {
+          this.trackSurface.onChangeCallback(wasDrawing ? 'floor' : 'obstacles');
+        }
         this.lastDrawPt = null;
         if (this.cameraMode === 'orbit' || this.cameraMode === 'top') {
           this.controls.enabled = true;

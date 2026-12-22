@@ -680,6 +680,172 @@ select:focus, input:focus {
   padding-right: 0;
 }
 
+/* Tinkercad-style 3D Object Inspector */
+.tc-inspector {
+  display: none;
+  position: absolute;
+  left: 10px;
+  bottom: 42px;
+  width: 248px;
+  z-index: 9;
+  background: rgba(16, 22, 31, 0.94);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  padding: 9px 10px;
+  color: var(--text-primary);
+  font-size: 11px;
+}
+
+.tc-inspector.is-visible {
+  display: block;
+}
+
+.tc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.tc-title {
+  font-weight: 700;
+  font-size: 11.5px;
+  color: #67e8f9;
+  letter-spacing: 0.02em;
+}
+
+.tc-close {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+
+.tc-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-primary);
+}
+
+.tc-row {
+  margin-bottom: 7px;
+}
+
+.tc-row-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 3px;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+}
+
+.tc-row-head strong {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.tc-slider-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tc-slider-line input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: #22d3ee;
+}
+
+.tc-mini-btn {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tc-mini-btn:hover {
+  border-color: rgba(34, 211, 238, 0.6);
+  background: rgba(34, 211, 238, 0.14);
+}
+
+.tc-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-bottom: 7px;
+}
+
+.tc-dim-box {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 4px 5px;
+}
+
+.tc-dim-box label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.tc-dim-box input[type="range"] {
+  width: 100%;
+  accent-color: #10b981;
+}
+
+.tc-swatches {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.tc-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.tc-swatch:hover {
+  transform: scale(1.15);
+}
+
+.tc-swatch.is-active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.7);
+}
+
+.tc-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.tc-actions button {
+  flex: 1;
+  font-size: 11px;
+  padding: 4px 6px;
+}
+
 /* Bottom Telemetry / Radio / Serial / Physics Drawer */
 /* Horizontal Resizable Splitter (Viewport / Drawer) */
 .splitter-h {
