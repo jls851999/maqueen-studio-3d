@@ -389,12 +389,36 @@
     }
 
     syncFromState(physics, mbState, showUltrasonicCone) {
-      // Pose (with real 3D gravity elevation, wheelie pitch, roll, and combat flips in YXZ Euler order)
-      const tiltMag = Math.min(Math.PI, Math.max(Math.abs(physics.pitch || 0), Math.abs(physics.roll || 0)));
-      const flipOffsetY = tiltMag > 0.65 ? 0.036 * Math.sin(Math.min(Math.PI * 0.5, (tiltMag - 0.65) * 0.9)) : 0;
-      this.group.position.set(physics.x, (physics.y || 0) + flipOffsetY, physics.z);
+      // Pose (real 3D gravity, wheelies, ramps, and zero-clipping exact hull elevation when tilted/flipped)
+      const pitch = physics.pitch || 0;
+      const roll = physics.roll || 0;
+      let liftY = 0;
+      if (Math.abs(pitch) > 0.02 || Math.abs(roll) > 0.02) {
+        // Compute exact lowest Y of Maqueen chassis + vertical micro:bit hull under (pitch, roll)
+        const cp = Math.cos(pitch), sp = Math.sin(pitch);
+        const cr = Math.cos(roll), sr = Math.sin(roll);
+        // Local hull sample points: [x, y, z] (bottom wheels/chassis at y=0, top of micro:bit at y=0.074)
+        const pts = [
+          [-0.041, 0.000, -0.032], [0.041, 0.000, -0.032],
+          [-0.041, 0.000,  0.046], [0.041, 0.000,  0.046],
+          [-0.041, 0.034, -0.032], [0.041, 0.034, -0.032],
+          [-0.041, 0.034,  0.046], [0.041, 0.034,  0.046],
+          [-0.026, 0.074, -0.006], [0.026, 0.074, -0.006],
+          [-0.026, 0.074,  0.004], [0.026, 0.074,  0.004]
+        ];
+        let minY = 0;
+        for (let i = 0; i < pts.length; i++) {
+          const lx = pts[i][0], ly = pts[i][1], lz = pts[i][2];
+          // YXZ Euler (local roll Z first, then pitch X; yaw Y doesn't affect world Y):
+          const y1 = lx * sr + ly * cr;
+          const y2 = y1 * cp + lz * sp;
+          if (y2 < minY) minY = y2;
+        }
+        liftY = -minY;
+      }
+      this.group.position.set(physics.x, (physics.y || 0) + liftY, physics.z);
       this.group.rotation.order = 'YXZ';
-      this.group.rotation.set(physics.pitch || 0, physics.theta, physics.roll || 0);
+      this.group.rotation.set(pitch, physics.theta, roll);
 
       // Wheel rotation (Local +X is Left; spinning wheel forward (+Z) rotates around +X positively!)
       this.wheelL.rotation.x = physics.wheelAngleL;

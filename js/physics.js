@@ -149,9 +149,12 @@
     }
 
     /**
-     * Apply a real-time combat knockback / flip impulse (e.g. from a LAN opponent ramming us).
+     * Apply a real-time combat push / climb-over impulse (e.g. from a LAN opponent pushing us).
      */
-    applyExternalImpulse(ix, iy, iz, dPitchVel, dRollVel) {
+    applyExternalImpulse(ix, iy, iz, dPitchVel, dRollVel, dx = 0, dz = 0) {
+      const lim = this.params.arenaHalfSize - 0.044;
+      if (dx) this.x = Math.max(-lim, Math.min(lim, this.x + dx));
+      if (dz) this.z = Math.max(-lim, Math.min(lim, this.z + dz));
       this.vx += ix || 0;
       this.vz += iz || 0;
       this.vy += iy || 0;
@@ -620,13 +623,14 @@
         this.pitchVel += ((targetFlipPitch - this.pitch) * 32 - this.pitchVel * 4.5 + rockTorque) * dt;
         this.rollVel += ((targetFlipRoll - this.roll) * 32 - this.rollVel * 4.5) * dt;
       } else if (this.grounded) {
-        // Real Maqueen wheelie & nose-dive: tall micro:bit + rear drive axle lifts visibly on sudden accel/reverse!
-        const wheeliePitch = Math.max(-0.52, Math.min(0.42, -aFwd * 0.24));
-        const cornerRoll = Math.max(-0.34, Math.min(0.34, aLatCentrip * 0.13));
+        // Real Maqueen wheelie & nose-dive: normal start lifts gently (~10 deg);
+        // aggressive reverse->forward slam pops a big wheelie (~20+ deg) that can climb onto another robot!
+        const wheeliePitch = Math.max(-0.48, Math.min(0.36, -aFwd * 0.085));
+        const cornerRoll = Math.max(-0.28, Math.min(0.28, aLatCentrip * 0.09));
         const targetPitch = slopePitch + wheeliePitch;
         const targetRoll = slopeRoll + cornerRoll;
-        const suspK = 78;
-        const suspC = 8.8;
+        const suspK = 88;
+        const suspC = 11.5;
         this.pitchVel += ((targetPitch - this.pitch) * suspK - this.pitchVel * suspC) * dt;
         this.rollVel += ((targetRoll - this.roll) * suspK - this.rollVel * suspC) * dt;
       } else {
@@ -848,29 +852,31 @@
 
     /**
      * Resolve rigid-body collisions between all local robots and against remote networked robots.
-     * Includes mass-weighted pushback, vertical pop, and tipping torque so fast rams can FLIP an opponent!
-     * Returns an array of LAN combat hit impulses to forward to remote peers.
+     * Realistic Maqueen behavior:
+     * - Normal flat collisions PUSH the other robot like real sumo robots (NO random flipping!).
+     * - Climbing ON TOP of another robot (via rapid forward-reverse wheelie nose-lift or jumping off a ramp)
+     *   lifts the climbing robot onto the opponent and can tip/flip it over!
+     * Returns an array of LAN push/climb impulses to forward to remote peers.
      */
     static resolveRobotCollisions(localRobots, remoteRobots = []) {
       const R = 0.044;
       const minDist = R * 2;
       const minDistSq = minDist * minDist;
-      const restitution = 0.44;
+      const restitution = 0.22;
       const lanHits = [];
 
-      const applyTipTorque = (target, nx, nz, impactSpeed) => {
-        if (impactSpeed < 0.08) return { dPitch: 0, dRoll: 0, popY: 0 };
-        const s = Math.sin(target.theta || 0);
-        const c = Math.cos(target.theta || 0);
-        // Hit vector in target's local frame (nFwd along +Z, nLeft along +X)
-        const nFwd = nx * s + nz * c;
-        const nLeft = nx * c - nz * s;
-        // High-speed ram pops target up and tips it away from the hit direction!
-        const intensity = Math.min(2.2, (impactSpeed - 0.05) * 5.8);
-        const dPitch = nFwd * intensity * 11.5;
-        const dRoll = -nLeft * intensity * 14.5;
-        const popY = Math.min(1.5, intensity * 0.65);
-        return { dPitch, dRoll, popY };
+      const driveForceAlong = (rob, nx, nz) => {
+        if (!rob || rob.flipped) return 0;
+        const avgCmd = ((rob.cmdLeft || 0) + (rob.cmdRight || 0)) * 0.5 / 255;
+        if (Math.abs(avgCmd) < 0.08) return 0;
+        const fx = Math.sin(rob.theta || 0);
+        const fz = Math.cos(rob.theta || 0);
+        return avgCmd * (fx * nx + fz * nz);
+      };
+
+      const isNoseLifted = (rob, otherY) => {
+        // True ONLY on an aggressive reverse->forward wheelie (>15 deg) or jumping from a ramp!
+        return ((rob.pitch || 0) < -0.26) || ((rob.y || 0) > (otherY || 0) + 0.014);
       };
 
       // 1. Local <-> Local robot pairs
@@ -878,39 +884,74 @@
         const a = localRobots[i];
         for (let j = i + 1; j < localRobots.length; j++) {
           const b = localRobots[j];
-          // Skip if one robot jumped cleanly over the other
-          if (Math.abs((a.y || 0) - (b.y || 0)) > 0.065) continue;
+          if (Math.abs((a.y || 0) - (b.y || 0)) > 0.075) continue;
 
           let dx = b.x - a.x;
           let dz = b.z - a.z;
           let distSq = dx * dx + dz * dz;
           if (distSq >= minDistSq) continue;
 
-          if (distSq < 1e-10) {
-            dx = 0.001;
-            dz = 0;
-            distSq = 1e-6;
-          }
+          if (distSq < 1e-10) { dx = 0.001; dz = 0; distSq = 1e-6; }
           const dist = Math.sqrt(distSq);
           const nx = dx / dist;
           const nz = dz / dist;
           const pen = minDist - dist;
 
+          // Check if either robot is doing a wheelie / ramp climb ON TOP of the other!
+          const aVelIntoB = a.vx * nx + a.vz * nz;
+          const bVelIntoA = -(b.vx * nx + b.vz * nz);
+          const aClimbingB = isNoseLifted(a, b.y) && (aVelIntoB > 0.05 || driveForceAlong(a, nx, nz) > 0.25);
+          const bClimbingA = isNoseLifted(b, a.y) && (bVelIntoA > 0.05 || driveForceAlong(b, -nx, -nz) > 0.25);
+
+          if (aClimbingB || bClimbingA) {
+            const climber = aClimbingB ? a : b;
+            const under = aClimbingB ? b : a;
+            const cnx = aClimbingB ? nx : -nx;
+            const cnz = aClimbingB ? nz : -nz;
+            // Climber rides up onto the other robot's chassis and can tip/flip over!
+            const rideHeight = (under.y || 0) + Math.min(0.036, 0.012 + pen * 0.85);
+            if (climber.y < rideHeight) {
+              climber.y = rideHeight;
+              climber.vy = Math.max(climber.vy, 0.18);
+              climber.grounded = false;
+            }
+            const s = Math.sin(climber.theta || 0);
+            const c = Math.cos(climber.theta || 0);
+            const offCenter = cnx * c - cnz * s; // lateral offset triggers realistic side-flip!
+            climber.pitchVel -= 4.8 * Math.min(1, pen / 0.02 + 0.3);
+            climber.rollVel += (offCenter >= 0 ? 1 : -1) * (5.2 + Math.abs(offCenter) * 7.5);
+            // Gently shove the bottom robot too
+            under.x += cnx * pen * 0.25;
+            under.z += cnz * pen * 0.25;
+            under.vx += cnx * 0.05;
+            under.vz += cnz * 0.05;
+            a.colliding = true;
+            b.colliding = true;
+            continue;
+          }
+
+          // Standard flat sumo collision: SOLID PUSHING (zero random flipping!)
           const invMA = 1 / Math.max(0.05, a.params.mass);
           const invMB = 1 / Math.max(0.05, b.params.mass);
           const invSum = invMA + invMB;
 
-          a.x -= nx * pen * (invMA / invSum);
-          a.z -= nz * pen * (invMA / invSum);
-          b.x += nx * pen * (invMB / invSum);
-          b.z += nz * pen * (invMB / invSum);
+          // Weight separation toward whoever is actively pushing harder!
+          const pushA = Math.max(0, driveForceAlong(a, nx, nz));
+          const pushB = Math.max(0, driveForceAlong(b, -nx, -nz));
+          const pushDiff = pushA - pushB; // >0 means A is pushing B
+          const shareB = Math.max(0.25, Math.min(0.82, (invMB / invSum) + pushDiff * 0.28));
+          const shareA = 1 - shareB;
+
+          a.x -= nx * pen * shareA;
+          a.z -= nz * pen * shareA;
+          b.x += nx * pen * shareB;
+          b.z += nz * pen * shareB;
 
           const rvx = b.vx - a.vx;
           const rvz = b.vz - a.vz;
           const vn = rvx * nx + rvz * nz;
 
           if (vn < 0) {
-            const impactSpeed = -vn;
             const jImp = -(1 + restitution) * vn / invSum;
             a.vx -= jImp * invMA * nx;
             a.vz -= jImp * invMA * nz;
@@ -920,17 +961,20 @@
             const tx = -nz;
             const tz = nx;
             const vt = rvx * tx + rvz * tz;
-            const spinKick = Math.max(-5.5, Math.min(5.5, vt * 14.0));
+            const spinKick = Math.max(-3.0, Math.min(3.0, vt * 8.0));
             a.omega -= spinKick * (invMA / invSum);
             b.omega += spinKick * (invMB / invSum);
+          }
 
-            // Real combat pop & flip torque (faster rammer tips the slower/broadside target!)
-            const speedA = Math.hypot(a.vx, a.vz);
-            const speedB = Math.hypot(b.vx, b.vz);
-            const tipB = applyTipTorque(b, nx, nz, impactSpeed * (speedA >= speedB ? 1.25 : 0.65));
-            const tipA = applyTipTorque(a, -nx, -nz, impactSpeed * (speedB >= speedA ? 1.25 : 0.65));
-            b.applyExternalImpulse(0, tipB.popY, 0, tipB.dPitch, tipB.dRoll);
-            a.applyExternalImpulse(0, tipA.popY, 0, tipA.dPitch, tipA.dRoll);
+          // Sustained sumo shoving: pushing robot transfers steady velocity to pushed robot!
+          if (pushA > 0.12 && pushA > pushB) {
+            const shove = (pushA - pushB) * 0.16;
+            b.vx += nx * shove;
+            b.vz += nz * shove;
+          } else if (pushB > 0.12 && pushB > pushA) {
+            const shove = (pushB - pushA) * 0.16;
+            a.vx -= nx * shove;
+            a.vz -= nz * shove;
           }
 
           const limA = a.params.arenaHalfSize - R;
@@ -952,7 +996,7 @@
         const invMA = 1 / Math.max(0.05, a.params.mass);
         for (let j = 0; j < remoteRobots.length; j++) {
           const r = remoteRobots[j];
-          if (Math.abs((a.y || 0) - (r.y || 0)) > 0.065) continue;
+          if (Math.abs((a.y || 0) - (r.y || 0)) > 0.075) continue;
 
           let dx = r.x - a.x;
           let dz = r.z - a.z;
@@ -965,37 +1009,65 @@
           const nz = dz / dist;
           const pen = minDist - dist;
 
+          const aVelIntoR = a.vx * nx + a.vz * nz;
+          const pushA = Math.max(0, driveForceAlong(a, nx, nz));
+
+          // Wheelie climb-over onto remote robot!
+          if (isNoseLifted(a, r.y) && (aVelIntoR > 0.05 || pushA > 0.25)) {
+            const rideHeight = (r.y || 0) + Math.min(0.036, 0.012 + pen * 0.85);
+            if (a.y < rideHeight) {
+              a.y = rideHeight;
+              a.vy = Math.max(a.vy, 0.18);
+              a.grounded = false;
+            }
+            const s = Math.sin(a.theta || 0);
+            const c = Math.cos(a.theta || 0);
+            const offCenter = nx * c - nz * s;
+            a.pitchVel -= 4.8 * Math.min(1, pen / 0.02 + 0.3);
+            a.rollVel += (offCenter >= 0 ? 1 : -1) * (5.2 + Math.abs(offCenter) * 7.5);
+            a.colliding = true;
+            continue;
+          }
+
           const invMR = 1 / Math.max(0.05, r.mass || 0.1275);
           const invSum = invMA + invMR;
 
-          a.x -= nx * pen * 0.72;
-          a.z -= nz * pen * 0.72;
+          // Push local robot back lightly while sending REAL sumo push displacement + velocity to remote PC!
+          const localBack = pushA > 0.15 ? 0.32 : 0.55;
+          a.x -= nx * pen * localBack;
+          a.z -= nz * pen * localBack;
 
           const rvx = (r.vx || 0) - a.vx;
           const rvz = (r.vz || 0) - a.vz;
           const vn = rvx * nx + rvz * nz;
+          let pushIx = 0, pushIz = 0;
           if (vn < 0) {
-            const impactSpeed = -vn;
             const jImp = -(1 + restitution) * vn / invSum;
-            a.vx -= jImp * invMA * nx;
-            a.vz -= jImp * invMA * nz;
+            a.vx -= jImp * invMA * nx * 0.65;
+            a.vz -= jImp * invMA * nz * 0.65;
+            pushIx += jImp * invMR * nx;
+            pushIz += jImp * invMR * nz;
             const vt = rvx * (-nz) + rvz * nx;
-            a.omega -= Math.max(-5.5, Math.min(5.5, vt * 14.0)) * (invMA / invSum);
+            a.omega -= Math.max(-3.0, Math.min(3.0, vt * 8.0)) * (invMA / invSum);
+          }
 
-            const tipA = applyTipTorque(a, -nx, -nz, impactSpeed * 0.85);
-            a.applyExternalImpulse(0, tipA.popY, 0, tipA.dPitch, tipA.dRoll);
-
-            // Compute knockback & flip impulse to send to the remote peer!
-            const tipR = applyTipTorque(r, nx, nz, impactSpeed * 1.2);
-            if (r._peerId && impactSpeed > 0.06) {
+          if (pushA > 0.10 || pen > 0.002) {
+            const shoveV = pushA * 0.18;
+            pushIx += nx * shoveV;
+            pushIz += nz * shoveV;
+            const pushDx = nx * pen * (pushA > 0.15 ? 0.72 : 0.45);
+            const pushDz = nz * pen * (pushA > 0.15 ? 0.72 : 0.45);
+            if (r._peerId) {
               lanHits.push({
                 targetPeerId: r._peerId,
                 targetBoardId: r._boardId,
-                ix: jImp * invMR * nx,
-                iy: tipR.popY,
-                iz: jImp * invMR * nz,
-                dPitch: tipR.dPitch,
-                dRoll: tipR.dRoll
+                dx: pushDx,
+                dz: pushDz,
+                ix: pushIx,
+                iy: 0,
+                iz: pushIz,
+                dPitch: 0,
+                dRoll: 0
               });
             }
           }

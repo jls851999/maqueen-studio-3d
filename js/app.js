@@ -244,7 +244,7 @@
           onRemoteHit: (hit) => {
             const target = this.boards.find(b => b.physics && b.id === hit.targetBoardId) || this.getPrimaryRobotBoard();
             if (target && target.physics) {
-              target.physics.applyExternalImpulse(hit.ix, hit.iy, hit.iz, hit.dPitch, hit.dRoll);
+              target.physics.applyExternalImpulse(hit.ix, hit.iy, hit.iz, hit.dPitch, hit.dRoll, hit.dx || 0, hit.dz || 0);
             }
           },
           onStatusChange: (st) => this._updateMultiplayerUI(st)

@@ -532,7 +532,13 @@
 
     _maybeStartRtc(remotePeerId) {
       if (!this.inArena || typeof RTCPeerConnection === 'undefined') return;
-      if (this._rtcPeers.has(remotePeerId)) return;
+      const existing = this._rtcPeers.get(remotePeerId);
+      if (existing) {
+        if (existing.open) return;
+        // Retry automatically if WebRTC handshake got stuck (>4.5s) because signaling raced!
+        if (performance.now() - (existing.createdAt || 0) < 4500) return;
+        this._closeRtcPeer(remotePeerId);
+      }
       // Deterministic initiator: smaller peerId creates the WebRTC offer
       if (this.peerId < remotePeerId) {
         this._createRtcConnection(remotePeerId, true);
@@ -544,7 +550,7 @@
       const pc = new RTCPeerConnection({
         iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
       });
-      const entry = { pc, dc: null, open: false, pendingIce: [] };
+      const entry = { pc, dc: null, open: false, pendingIce: [], createdAt: performance.now() };
       this._rtcPeers.set(remotePeerId, entry);
 
       pc.onicecandidate = (ev) => {
@@ -679,8 +685,16 @@
       if (this._mqtt && this._mqtt.connected) {
         this._mqtt.publish(this._topicPresence(), JSON.stringify(msg));
       }
-      if (this.inArena && performance.now() - this._lastBroadcastMs > 250) {
-        this.broadcastLocalRobots(null, true);
+      if (this.inArena) {
+        // Keep trying to upgrade any LAN arena peer to direct 60 Hz WebRTC P2P
+        for (const [pid, info] of this.discoveredPeers.entries()) {
+          if (info.inArena && info.via !== 'local') {
+            this._maybeStartRtc(pid);
+          }
+        }
+        if (performance.now() - this._lastBroadcastMs > 250) {
+          this.broadcastLocalRobots(null, true);
+        }
       }
     }
 
@@ -723,7 +737,7 @@
         const allHaveP2P = remoteLanArenaPeers > 0 && p2pSent >= remoteLanArenaPeers;
         if (!highFreqPose || !allHaveP2P) {
           const now = performance.now();
-          if (!highFreqPose || now - this._lastMqttPoseMs >= 45) {
+          if (!highFreqPose || now - this._lastMqttPoseMs >= 28) {
             this._lastMqttPoseMs = now;
             this._mqtt.publish(this._topicArena(), serialized);
           }
@@ -732,7 +746,8 @@
     }
 
     /**
-     * Broadcast local robots' full 3D poses at 50 Hz over direct P2P (or ~22 Hz MQTT fallback).
+     * Broadcast local robots' compact 3D poses at 60 Hz over direct P2P (or ~35 Hz MQTT fallback).
+     * Heavy metadata (5x5 LEDs, neopixels, name) is only attached every 200ms to keep packets tiny (~90B)!
      */
     broadcastLocalRobots(robotBoards, force = false) {
       if (robotBoards) this._lastLocalRobotBoards = robotBoards;
@@ -741,18 +756,19 @@
       if (!boards || !boards.length) return;
 
       const now = performance.now();
-      const intervalMs = this._getOpenP2PCount() > 0 ? 20 : 35;
+      const intervalMs = this._getOpenP2PCount() > 0 ? 16 : 28;
       if (!force && now - this._lastBroadcastMs < intervalMs) return;
       this._lastBroadcastMs = now;
+
+      const includeMeta = force || !this._lastMetaMs || (now - this._lastMetaMs >= 200);
+      if (includeMeta) this._lastMetaMs = now;
 
       const list = [];
       for (const b of boards) {
         if (!b.physics) continue;
         const p = b.physics;
-        list.push({
+        const item = {
           boardId: b.id,
-          name: `${this.playerName} · ${b.name}`,
-          accentColor: this.playerColor,
           x: Math.round(p.x * 10000) / 10000,
           y: Math.round((p.y || 0) * 10000) / 10000,
           z: Math.round(p.z * 10000) / 10000,
@@ -765,17 +781,22 @@
           roll: Math.round((p.roll || 0) * 1000) / 1000,
           flipped: !!p.flipped,
           wheelAngleL: Math.round(p.wheelAngleL * 100) / 100,
-          wheelAngleR: Math.round(p.wheelAngleR * 100) / 100,
-          mass: p.params.mass,
-          ledLeft: p.ledLeft,
-          ledRight: p.ledRight,
-          irLeft: p.irLeft,
-          irRight: p.irRight,
-          neopixels: p.neopixels,
-          servo1: p.servo1,
-          servo2: p.servo2,
-          leds: b.runtime && b.runtime.state ? Array.from(b.runtime.state.leds) : null
-        });
+          wheelAngleR: Math.round(p.wheelAngleR * 100) / 100
+        };
+        if (includeMeta) {
+          item.name = `${this.playerName} · ${b.name}`;
+          item.accentColor = this.playerColor;
+          item.mass = p.params.mass;
+          item.ledLeft = p.ledLeft;
+          item.ledRight = p.ledRight;
+          item.irLeft = p.irLeft;
+          item.irRight = p.irRight;
+          item.neopixels = p.neopixels;
+          item.servo1 = p.servo1;
+          item.servo2 = p.servo2;
+          item.leds = b.runtime && b.runtime.state ? Array.from(b.runtime.state.leds) : null;
+        }
+        list.push(item);
       }
 
       this._sendArena({
@@ -786,15 +807,20 @@
     }
 
     /**
-     * Send a real-time combat knockback & flip impulse when our local robot rams a remote robot!
+     * Send a real-time sumo push / climb impulse when our local robot pushes a remote robot!
      */
     sendCombatHit(hit) {
       if (!this.inArena || !hit) return;
+      const now = performance.now();
+      if (this._lastHitSentMs && now - this._lastHitSentMs < 30) return;
+      this._lastHitSentMs = now;
       this._sendArena({
         type: 'hit',
         peerId: this.peerId,
         targetPeerId: hit.targetPeerId,
         targetBoardId: hit.targetBoardId,
+        dx: Math.round((hit.dx || 0) * 10000) / 10000,
+        dz: Math.round((hit.dz || 0) * 10000) / 10000,
         ix: Math.round((hit.ix || 0) * 1000) / 1000,
         iy: Math.round((hit.iy || 0) * 1000) / 1000,
         iz: Math.round((hit.iz || 0) * 1000) / 1000,
@@ -992,8 +1018,8 @@
               lastSeen: now
             });
           } else {
-            existing.name = r.name || existing.name;
-            existing.accentColor = r.accentColor || existing.accentColor;
+            if (r.name) existing.name = r.name;
+            if (r.accentColor !== undefined) existing.accentColor = r.accentColor;
             existing.target = {
               x: r.x, y: r.y || 0, z: r.z, theta: r.theta,
               vx: r.vx || 0, vy: r.vy || 0, vz: r.vz || 0, omega: r.omega || 0,
@@ -1001,23 +1027,22 @@
               wheelAngleL: r.wheelAngleL || 0, wheelAngleR: r.wheelAngleR || 0,
               rxTime: now
             };
-            existing.mbState = mbState;
+            if (r.leds) existing.mbState = mbState;
             existing.lastSeen = now;
-            Object.assign(existing.physics, {
-              vx: r.vx || 0,
-              vy: r.vy || 0,
-              vz: r.vz || 0,
-              omega: r.omega || 0,
-              flipped: !!r.flipped,
-              mass: r.mass || 0.1275,
-              ledLeft: !!r.ledLeft,
-              ledRight: !!r.ledRight,
-              irLeft: r.irLeft ?? 1,
-              irRight: r.irRight ?? 1,
-              neopixels: r.neopixels || [0, 0, 0, 0],
-              servo1: r.servo1 ?? 90,
-              servo2: r.servo2 ?? 90
-            });
+            const ep = existing.physics;
+            ep.vx = r.vx || 0;
+            ep.vy = r.vy || 0;
+            ep.vz = r.vz || 0;
+            ep.omega = r.omega || 0;
+            ep.flipped = !!r.flipped;
+            if (r.mass !== undefined) ep.mass = r.mass;
+            if (r.ledLeft !== undefined) ep.ledLeft = !!r.ledLeft;
+            if (r.ledRight !== undefined) ep.ledRight = !!r.ledRight;
+            if (r.irLeft !== undefined) ep.irLeft = r.irLeft;
+            if (r.irRight !== undefined) ep.irRight = r.irRight;
+            if (r.neopixels !== undefined) ep.neopixels = r.neopixels;
+            if (r.servo1 !== undefined) ep.servo1 = r.servo1;
+            if (r.servo2 !== undefined) ep.servo2 = r.servo2;
           }
         }
 
@@ -1048,14 +1073,14 @@
     }
 
     /**
-     * Silky-smooth 60 FPS dead-reckoning + exponential interpolation for remote robots.
-     * Eliminates stutter/rubber-banding even over Wi-Fi!
+     * Butter-smooth 60 FPS velocity-tracked interpolation for remote robots.
+     * Advances smoothly every frame with gentle dead-reckoning (zero step-by-step jerking!).
      */
     stepInterpolation(dt) {
       if (!this.inArena || this.remoteRobots.size === 0) return;
       const now = performance.now();
-      const alphaPos = 1 - Math.exp(-22 * dt);
-      const alphaAng = 1 - Math.exp(-20 * dt);
+      const alphaPos = 1 - Math.exp(-14 * dt);
+      const alphaAng = 1 - Math.exp(-14 * dt);
 
       const wrapAngle = (a) => {
         while (a > Math.PI) a -= Math.PI * 2;
@@ -1068,8 +1093,8 @@
         const p = r.physics;
         const t = r.target;
 
-        // Extrapolate smoothly using remote robot's velocity (clamped to 120ms to prevent overshoot)
-        const ageSec = Math.min(0.12, Math.max(0, (now - (t.rxTime || now)) * 0.001));
+        // Advance smoothly at remote velocity + blend gently toward authoritative target
+        const ageSec = Math.min(0.065, Math.max(0, (now - (t.rxTime || now)) * 0.001));
         const predX = Math.max(-0.96, Math.min(0.96, t.x + (t.vx || 0) * ageSec));
         const predZ = Math.max(-0.96, Math.min(0.96, t.z + (t.vz || 0) * ageSec));
         const predY = Math.max(0, (t.y || 0) + (t.vy || 0) * ageSec - 0.5 * 9.81 * ageSec * ageSec);
