@@ -52,9 +52,9 @@
         pwmDeadzone: 24,        // PWM below 24 stalls due to N20 static friction
         motorTau: 0.075,        // s (rotor + 1:150 gearbox response time)
         motorAsymmetry: 0.028,  // +2.8% realistic M1/M2 manufacturing spread
-        grip: 0.55,             // Tire-to-track-mat static friction coefficient (smooth glossy mat)
-        lateralGripRatio: 0.54, // Narrow tires slide noticeably in fast corners & sudden pivots
-        rollingDrag: 0.038,     // Caster wheel + gearbox rolling resistance
+        grip: 0.85,             // High-grip silicone tire traction (firm on floor & rough bridges)
+        lateralGripRatio: 0.68, // Crisp cornering with realistic drift at high speed
+        rollingDrag: 0.032,     // Caster wheel + gearbox rolling resistance
         arenaHalfSize: 0.98     // 2.0m x 2.0m arena (with 2cm margin)
       };
       Object.assign(this.params, options);
@@ -204,10 +204,12 @@
         const obs = obstacles[i];
         if (obs.type !== 'ramp' && obs.type !== 'prism' && obs.type !== 'bridge' && obs.type !== 'platform') continue;
         const rot = obs.rot || 0;
-        const cosR = Math.cos(-rot);
-        const sinR = Math.sin(-rot);
+        const cosR = Math.cos(rot);
+        const sinR = Math.sin(rot);
         const relX = x - obs.x;
         const relZ = z - obs.z;
+        // Exact inverse of Three.js rotation.y = rot:
+        // World (relX, relZ) = (lx*cos + lz*sin, -lx*sin + lz*cos)
         const lx = relX * cosR - relZ * sinR;
         const lz = relX * sinR + relZ * cosR;
 
@@ -215,7 +217,7 @@
         const hz = (obs.d || 0.30) * 0.5;
         const h = obs.h || 0.05;
         const baseY = obs.y || 0;
-        if (Math.abs(lx) > hx + 0.025 || Math.abs(lz) > hz + 0.025) continue;
+        if (Math.abs(lx) > hx + 0.028 || Math.abs(lz) > hz + 0.028) continue;
 
         const clampedZ = Math.max(-hz, Math.min(hz, lz));
         let surfH = 0;
@@ -263,14 +265,13 @@
         }
 
         // Only stand on surfaces reachable from our current height (allows driving UNDERNEATH floating platforms!)
-        if (surfH > bestH && surfH <= refY + 0.036) {
+        if (surfH > bestH && surfH <= refY + 0.048) {
           bestH = surfH;
           onStructure = true;
-          const cosW = Math.cos(rot);
-          const sinW = Math.sin(rot);
-          bestNx = lnx * cosW - lnz * sinW;
+          // Exact Three.js rotation.y = rot local -> world normal transform
+          bestNx = lnx * cosR + lnz * sinR;
           bestNy = lny;
-          bestNz = lnx * sinW + lnz * cosW;
+          bestNz = -lnx * sinR + lnz * cosR;
         }
       }
       return { height: bestH, nx: bestNx, ny: bestNy, nz: bestNz, onStructure };
@@ -463,10 +464,10 @@
         if (t2 <= 0.002) return null;
         return Math.max(0.02, t1);
       }
-      // Oriented bounding box in XZ
+      // Oriented bounding box in XZ (exact inverse of Three.js rotation.y = rot)
       const rot = obs.rot || 0;
-      const cosR = Math.cos(-rot);
-      const sinR = Math.sin(-rot);
+      const cosR = Math.cos(rot);
+      const sinR = Math.sin(rot);
       const relX = ox - obs.x;
       const relZ = oz - obs.z;
       const lox = relX * cosR - relZ * sinR;
@@ -592,21 +593,21 @@
       const slipL = vWheelL - vGroundL;
       const slipR = vWheelR - vGroundR;
 
-      // Stribeck static -> kinetic friction drop (high-grip textured surface on 3D bridges/ramps/platforms!)
+      // Stribeck static -> kinetic friction drop (rough rubberized grip on 3D bridges/ramps/platforms!)
       const onStruct = !!this.onStructure;
       const stribeck = (absSlip) => onStruct
-        ? (0.90 + 0.10 * Math.exp(-Math.pow(absSlip / 0.08, 1.6)))
-        : (0.68 + 0.32 * Math.exp(-Math.pow(absSlip / 0.055, 1.6)));
-      const effectiveGrip = onStruct ? Math.max(1.05, p.grip * 1.95) : p.grip;
+        ? 1.0
+        : (0.76 + 0.24 * Math.exp(-Math.pow(absSlip / 0.065, 1.6)));
+      const effectiveGrip = onStruct ? Math.max(1.6, p.grip * 2.4) : p.grip;
       const muL = effectiveGrip * stribeck(Math.abs(slipL));
       const muR = effectiveGrip * stribeck(Math.abs(slipR));
 
-      // Motor stall torque limit (N20 at 4.5V)
-      const maxMotorForce = 1.65 * (this.effectiveVoltage / 4.5);
+      // Motor stall torque limit (N20 1:150 high-torque gearbox at 4.5V)
+      const maxMotorForce = (onStruct ? 2.45 : 1.95) * (this.effectiveVoltage / 4.5);
       const fCapL = Math.min(muL * normalL, maxMotorForce);
       const fCapR = Math.min(muR * normalR, maxMotorForce);
 
-      const slipGain = onStruct ? 10.5 : 7.4; // Firm grip on textured bridge/ramp surface
+      const slipGain = onStruct ? 15.0 : 9.2; // Rough high-traction tires
       const fL = Math.max(-fCapL, Math.min(fCapL, slipL * slipGain));
       const fR = Math.max(-fCapR, Math.min(fCapR, slipR * slipGain));
 
@@ -620,13 +621,13 @@
       // When wheels are pushing/reversing hard (255 PWM turbo or violent pivot), lateral grip drops sharply -> real drift!
       const utilL = fCapL > 1e-4 ? Math.abs(fL) / fCapL : 0;
       const utilR = fCapR > 1e-4 ? Math.abs(fR) / fCapR : 0;
-      const avgUtil = Math.min(0.94, 0.5 * (utilL + utilR));
-      const latEllipseScale = Math.sqrt(Math.max(0.16, 1 - avgUtil * avgUtil));
+      const avgUtil = Math.min(0.92, 0.5 * (utilL + utilR));
+      const latEllipseScale = Math.sqrt(Math.max(0.22, 1 - avgUtil * avgUtil));
       const latStribeck = stribeck(Math.abs(vLeft) * 1.4);
 
       const maxLatForce = effectiveGrip * p.lateralGripRatio * (normalL + normalR) * latEllipseScale * latStribeck;
-      // Cornering stiffness (soft enough to let realistic lateral drift develop at high speed)
-      const rawFLat = -vLeft * 20.0 * p.mass;
+      // Cornering stiffness
+      const rawFLat = -vLeft * 22.0 * p.mass;
       const fLeft = Math.max(-maxLatForce, Math.min(maxLatForce, rawFLat));
 
       // 6. Subtle deterministic surface texture & front caster micro-perturbations (no laser-rail driving!)
@@ -635,14 +636,14 @@
         Math.sin(this.x * 37.0 + this.z * 23.0) * 0.55 +
         Math.cos(this.x * 61.0 - this.z * 47.0) * 0.45;
       // Speed-scaled yaw perturbation from floor seams & front steel ball caster chatter
-      const surfaceYawNoise = floorRipple * 0.0012 * Math.min(1.5, speedAbs / 0.14);
-      const surfaceLatNoise = Math.sin(this.x * 29.0 - this.z * 53.0) * 0.015 * Math.min(1.4, speedAbs / 0.16);
+      const surfaceYawNoise = floorRipple * 0.0010 * Math.min(1.4, speedAbs / 0.14);
+      const surfaceLatNoise = Math.sin(this.x * 29.0 - this.z * 53.0) * 0.012 * Math.min(1.3, speedAbs / 0.16);
 
       // 6b. 3D Terrain surface & gravity coupling (ramps, prisms, bridges, airborne, flipped)
       const tractionScale = this.grounded ? (this.flipped ? 0.08 : 1.0) : 0.0;
       const gn = this.groundNormal;
-      // 1:150 geared N20 drive wheels hold slopes well on textured bridges/ramps without sliding down like ice
-      const slopeGScale = onStruct ? 0.42 : 1.0;
+      // 1:150 geared N20 drive wheels lock tightly onto rough bridges/ramps without sliding down
+      const slopeGScale = onStruct ? 0.16 : 1.0;
       const slopeAccelWorldX = this.grounded ? g * gn.x * slopeGScale : 0;
       const slopeAccelWorldZ = this.grounded ? g * gn.z * slopeGScale : 0;
       const slopeAccelFwd = slopeAccelWorldX * s + slopeAccelWorldZ * c;
@@ -823,8 +824,8 @@
         // 3D Ramps are drivable from the slope side; only the steep back vertical wall blocks when low
         if (obs.type === 'ramp') {
           const rot = obs.rot || 0;
-          const cosR = Math.cos(-rot);
-          const sinR = Math.sin(-rot);
+          const cosR = Math.cos(rot);
+          const sinR = Math.sin(rot);
           const relX = this.x - obs.x;
           const relZ = this.z - obs.z;
           const lx = relX * cosR - relZ * sinR;
@@ -834,10 +835,9 @@
           const h = obs.h || 0.050;
           if (Math.abs(lx) < hx + robotRadius * 0.6 && lz > hz - 0.01 && lz < hz + robotRadius && (this.y || 0) < obsBaseY + h - 0.018) {
             const pen = (hz + robotRadius) - lz;
-            const cosW = Math.cos(rot);
-            const sinW = Math.sin(rot);
-            const nx = -sinW;
-            const nz = cosW;
+            // Local +Z normal -> World (+sin(rot), +cos(rot))
+            const nx = sinR;
+            const nz = cosR;
             this.x += nx * pen;
             this.z += nz * pen;
             const vn = this.vx * nx + this.vz * nz;
@@ -871,10 +871,10 @@
             this.colliding = true;
           }
         } else {
-          // Circle vs Oriented Box in XZ
+          // Circle vs Oriented Box in XZ (exact inverse of Three.js rotation.y = rot)
           const rot = obs.rot || 0;
-          const cosR = Math.cos(-rot);
-          const sinR = Math.sin(-rot);
+          const cosR = Math.cos(rot);
+          const sinR = Math.sin(rot);
           const relX = this.x - obs.x;
           const relZ = this.z - obs.z;
           const lx = relX * cosR - relZ * sinR;
@@ -907,10 +907,8 @@
                 pen = pz + robotRadius;
               }
             }
-            const cosW = Math.cos(rot);
-            const sinW = Math.sin(rot);
-            const nx = lnx * cosW - lnz * sinW;
-            const nz = lnx * sinW + lnz * cosW;
+            const nx = lnx * cosR + lnz * sinR;
+            const nz = -lnx * sinR + lnz * cosR;
 
             this.x += nx * pen;
             this.z += nz * pen;
@@ -927,90 +925,154 @@
     }
 
     /**
-     * Resolve rigid-body collisions between all local robots and against remote networked robots.
-     * Realistic Maqueen behavior:
-     * - Normal flat collisions PUSH the other robot like real sumo robots (NO random flipping!).
-     * - Climbing ON TOP of another robot (via rapid forward-reverse wheelie nose-lift or jumping off a ramp)
-     *   lifts the climbing robot onto the opponent and can tip/flip it over!
-     * Returns an array of LAN push/climb impulses to forward to remote peers.
+     * Multi-part composite hitbox for DFRobot Maqueen Lite V4.2:
+     * - Front nose + HC-SR04 housing
+     * - Rear chassis body
+     * - Left flat wheel cylinder (protruding past PCB at local +X = +37mm)
+     * - Right flat wheel cylinder (protruding past PCB at local -X = -37mm)
+     * Allows realistic wheel-to-wheel hooking, corner-catching, pushing, and flipping!
+     */
+    static getHitboxParts(rob) {
+      const s = Math.sin(rob.theta || 0);
+      const c = Math.cos(rob.theta || 0);
+      const x = rob.x || 0;
+      const z = rob.z || 0;
+      const toW = (lx, lz) => ({
+        x: x + lx * c + lz * s,
+        z: z - lx * s + lz * c
+      });
+      // Two protruding flat wheel cylinders (front/rear edges of the 42mm wheels) + narrower chassis core
+      const pFront = toW(0, 0.020);
+      const pRear = toW(0, -0.015);
+      const pWheelL = toW(+0.036, -0.002);
+      const pWheelR = toW(-0.036, -0.002);
+      return [
+        { kind: 'chassis', x: pFront.x, z: pFront.z, r: 0.026 },
+        { kind: 'chassis', x: pRear.x, z: pRear.z, r: 0.027 },
+        { kind: 'wheelL', x: pWheelL.x, z: pWheelL.z, r: 0.015 },
+        { kind: 'wheelR', x: pWheelR.x, z: pWheelR.z, r: 0.015 }
+      ];
+    }
+
+    /**
+     * Resolve rigid-body collisions between all robots using their 4-part composite hitbox
+     * (chassis + 2 flat protruding wheel cylinders) with rough rubber-on-ABS friction & real lever-arm torque!
      */
     static resolveRobotCollisions(localRobots, remoteRobots = []) {
-      const R = 0.044;
-      const minDist = R * 2;
-      const minDistSq = minDist * minDist;
-      const restitution = 0.04; // Real ABS plastic chassis (nearly inelastic, no rubber-ball bounce!)
+      const restitution = 0.03; // Inelastic ABS + silicone tires (no bouncy marbles)
+      const muContact = 0.78;   // High rough friction so robots hook & grip each other!
       const lanHits = [];
 
       const driveForceAlong = (rob, nx, nz) => {
         if (!rob || rob.flipped) return 0;
         const avgCmd = ((rob.cmdLeft || 0) + (rob.cmdRight || 0)) * 0.5 / 255;
-        if (Math.abs(avgCmd) < 0.08) return 0;
+        if (Math.abs(avgCmd) < 0.06) return 0;
         const fx = Math.sin(rob.theta || 0);
         const fz = Math.cos(rob.theta || 0);
         return avgCmd * (fx * nx + fz * nz);
       };
 
       const isNoseLifted = (rob, otherY) => {
-        // True ONLY on an aggressive reverse->forward wheelie (>15 deg) or jumping from a ramp!
-        return ((rob.pitch || 0) < -0.26) || ((rob.y || 0) > (otherY || 0) + 0.014);
+        return ((rob.pitch || 0) < -0.22) || ((rob.y || 0) > (otherY || 0) + 0.012);
       };
 
-      // 1. Local <-> Local robot pairs
+      // Helper: find deepest contact between two composite 4-part hitboxes (broadphase 0.11m)
+      const findBestContact = (partsA, partsB) => {
+        let best = null;
+        for (let ia = 0; ia < partsA.length; ia++) {
+          const pa = partsA[ia];
+          for (let ib = 0; ib < partsB.length; ib++) {
+            const pb = partsB[ib];
+            const minD = pa.r + pb.r;
+            const dx = pb.x - pa.x;
+            const dz = pb.z - pa.z;
+            const dSq = dx * dx + dz * dz;
+            if (dSq >= minD * minD) continue;
+            const dist = dSq > 1e-10 ? Math.sqrt(dSq) : 0.001;
+            const pen = minD - dist;
+            if (!best || pen > best.pen) {
+              const nx = dSq > 1e-10 ? dx / dist : 1;
+              const nz = dSq > 1e-10 ? dz / dist : 0;
+              best = {
+                pa, pb, nx, nz, pen,
+                cx: pa.x + nx * (pa.r - pen * 0.5),
+                cz: pa.z + nz * (pa.r - pen * 0.5),
+                isWheelHook: (pa.kind !== 'chassis' || pb.kind !== 'chassis')
+              };
+            }
+          }
+        }
+        return best;
+      };
+
+      // Precompute hitboxes once
+      const partsList = localRobots.map(r => MaqueenPhysics.getHitboxParts(r));
+
+      // 1. Local <-> Local (includes Shadow LAN robots!)
       for (let i = 0; i < localRobots.length; i++) {
         const a = localRobots[i];
         for (let j = i + 1; j < localRobots.length; j++) {
           const b = localRobots[j];
           if (Math.abs((a.y || 0) - (b.y || 0)) > 0.075) continue;
+          const bdx = b.x - a.x;
+          const bdz = b.z - a.z;
+          if (bdx * bdx + bdz * bdz > 0.11 * 0.11) continue;
 
-          let dx = b.x - a.x;
-          let dz = b.z - a.z;
-          let distSq = dx * dx + dz * dz;
-          if (distSq >= minDistSq) continue;
+          const hit = findBestContact(partsList[i], partsList[j]);
+          if (!hit) continue;
 
-          if (distSq < 1e-10) { dx = 0.001; dz = 0; distSq = 1e-6; }
-          const dist = Math.sqrt(distSq);
-          const nx = dx / dist;
-          const nz = dz / dist;
-          const pen = minDist - dist;
+          const { nx, nz, pen, cx, cz, isWheelHook } = hit;
 
-          // Check if either robot is doing a deliberate wheelie / ramp climb ON TOP of the other!
+          // Contact lever arms from each robot's center
+          const rAx = cx - a.x;
+          const rAz = cz - a.z;
+          const rBx = cx - b.x;
+          const rBz = cz - b.z;
+
+          // Check wheelie / ramp climb OR aggressive wheel-on-wheel climb-over!
           const aVelIntoB = a.vx * nx + a.vz * nz;
           const bVelIntoA = -(b.vx * nx + b.vz * nz);
-          const aClimbingB = isNoseLifted(a, b.y) && (aVelIntoB > 0.05 || driveForceAlong(a, nx, nz) > 0.25);
-          const bClimbingA = isNoseLifted(b, a.y) && (bVelIntoA > 0.05 || driveForceAlong(b, -nx, -nz) > 0.25);
+          const pushA = Math.max(0, driveForceAlong(a, nx, nz));
+          const pushB = Math.max(0, driveForceAlong(b, -nx, -nz));
+          const wheelClimbA = isWheelHook && pushA > 0.55 && pen > 0.004 && Math.abs(a.pitch || 0) > 0.10;
+          const wheelClimbB = isWheelHook && pushB > 0.55 && pen > 0.004 && Math.abs(b.pitch || 0) > 0.10;
+          const aClimbingB = (isNoseLifted(a, b.y) || wheelClimbA) && (aVelIntoB > 0.04 || pushA > 0.25);
+          const bClimbingA = (isNoseLifted(b, a.y) || wheelClimbB) && (bVelIntoA > 0.04 || pushB > 0.25);
 
           if (aClimbingB || bClimbingA) {
             const climber = aClimbingB ? a : b;
             const under = aClimbingB ? b : a;
             const cnx = aClimbingB ? nx : -nx;
             const cnz = aClimbingB ? nz : -nz;
-            const rideHeight = (under.y || 0) + Math.min(0.036, 0.012 + pen * 0.85);
+            const rideHeight = (under.y || 0) + Math.min(0.040, 0.014 + pen * 0.95);
             if (climber.y < rideHeight) {
               climber.y = rideHeight;
-              climber.vy = Math.max(climber.vy, 0.14);
+              climber.vy = Math.max(climber.vy, 0.18);
               climber.grounded = false;
             }
             const s = Math.sin(climber.theta || 0);
             const c = Math.cos(climber.theta || 0);
             const offCenter = cnx * c - cnz * s;
-            climber.pitchVel -= 4.2 * Math.min(1, pen / 0.02 + 0.3);
-            climber.rollVel += (offCenter >= 0 ? 1 : -1) * (4.5 + Math.abs(offCenter) * 6.5);
-            under.x += cnx * pen * 0.2;
-            under.z += cnz * pen * 0.2;
+            climber.pitchVel -= 4.8 * Math.min(1, pen / 0.018 + 0.35);
+            climber.rollVel += (offCenter >= 0 ? 1 : -1) * (5.2 + Math.abs(offCenter) * 7.0);
+            // Also tip the underneath robot when climbed from the side/wheel!
+            under.rollVel -= (offCenter >= 0 ? 1 : -1) * 3.8;
+            under.x += cnx * pen * 0.25;
+            under.z += cnz * pen * 0.25;
             a.colliding = true;
             b.colliding = true;
             continue;
           }
 
-          // Standard flat ABS-to-ABS collision: REALISTIC WEIGHTED PUSHING (no catapulting!)
+          // Composite rigid-body separation + normal & rough tangential friction impulses!
           const invMA = 1 / Math.max(0.05, a.params.mass);
           const invMB = 1 / Math.max(0.05, b.params.mass);
+          const invIA = 1 / Math.max(1e-5, a.Iz || 0.00025);
+          const invIB = 1 / Math.max(1e-5, b.Iz || 0.00025);
           const invSum = invMA + invMB;
 
-          const pushA = Math.max(0, driveForceAlong(a, nx, nz));
-          const pushB = Math.max(0, driveForceAlong(b, -nx, -nz));
           const pushDiff = pushA - pushB;
-          const shareB = Math.max(0.30, Math.min(0.75, (invMB / invSum) + pushDiff * 0.22));
+          const shareB = Math.max(0.28, Math.min(0.76, (invMB / invSum) + pushDiff * 0.24));
           const shareA = 1 - shareB;
 
           a.x -= nx * pen * shareA;
@@ -1018,49 +1080,74 @@
           b.x += nx * pen * shareB;
           b.z += nz * pen * shareB;
 
-          // Inelastic momentum exchange along contact normal
-          const rvx = b.vx - a.vx;
-          const rvz = b.vz - a.vz;
+          // Velocity of contact point on each body (v + omega x r; in Y-up: (+omega * r_z, -omega * r_x))
+          const vAx = a.vx + (a.omega || 0) * rAz;
+          const vAz = a.vz - (a.omega || 0) * rAx;
+          const vBx = b.vx + (b.omega || 0) * rBz;
+          const vBz = b.vz - (b.omega || 0) * rBx;
+
+          const rvx = vBx - vAx;
+          const rvz = vBz - vAz;
           const vn = rvx * nx + rvz * nz;
 
-          if (vn < 0) {
-            const jImp = -(1 + restitution) * vn / invSum;
-            a.vx -= jImp * invMA * nx;
-            a.vz -= jImp * invMA * nz;
-            b.vx += jImp * invMB * nx;
-            b.vz += jImp * invMB * nz;
+          // Cross products (r x n)_y = r_z * n_x - r_x * n_z
+          const rAxN = rAz * nx - rAx * nz;
+          const rBxN = rBz * nx - rBx * nz;
+          const denomN = invSum + rAxN * rAxN * invIA + rBxN * rBxN * invIB;
 
-            const tx = -nz;
-            const tz = nx;
-            const vt = rvx * tx + rvz * tz;
-            const spinKick = Math.max(-2.2, Math.min(2.2, vt * 5.0));
-            a.omega -= spinKick * (invMA / invSum);
-            b.omega += spinKick * (invMB / invSum);
+          let jNormal = 0;
+          if (vn < 0) {
+            jNormal = -(1 + restitution) * vn / denomN;
+            a.vx -= jNormal * invMA * nx;
+            a.vz -= jNormal * invMA * nz;
+            b.vx += jNormal * invMB * nx;
+            b.vz += jNormal * invMB * nz;
+            a.omega = Math.max(-9, Math.min(9, a.omega - rAxN * jNormal * invIA));
+            b.omega = Math.max(-9, Math.min(9, b.omega + rBxN * jNormal * invIB));
           }
 
-          // Realistic steady sumo pushing: pusher slows down (2x mass + friction) and matches pushed speed
-          if (pushA > 0.12 && pushA > pushB) {
-            const targetPushV = Math.min(0.16, (pushA - pushB) * 0.15);
+          // Rough Coulomb tangential friction (makes wheels & chassis HOOK and GRIP instead of sliding!)
+          const tx = -nz;
+          const tz = nx;
+          const vt = rvx * tx + rvz * tz;
+          const rAxT = rAz * tx - rAx * tz;
+          const rBxT = rBz * tx - rBx * tz;
+          const denomT = invSum + rAxT * rAxT * invIA + rBxT * rBxT * invIB;
+          const maxFric = Math.max(jNormal, 0.008) * (isWheelHook ? muContact * 1.35 : muContact);
+          const jTan = Math.max(-maxFric, Math.min(maxFric, -vt / denomT));
+
+          a.vx -= jTan * invMA * tx;
+          a.vz -= jTan * invMA * tz;
+          b.vx += jTan * invMB * tx;
+          b.vz += jTan * invMB * tz;
+          a.omega = Math.max(-9, Math.min(9, a.omega - rAxT * jTan * invIA));
+          b.omega = Math.max(-9, Math.min(9, b.omega + rBxT * jTan * invIB));
+
+          // Realistic sumo pushing with off-center turning & wheel-hook tipping
+          if (pushA > 0.10 && pushA > pushB) {
+            const targetPushV = Math.min(0.18, (pushA - pushB) * 0.17);
             const curBv = b.vx * nx + b.vz * nz;
             if (curBv < targetPushV) {
-              const dv = (targetPushV - curBv) * 0.35;
+              const dv = (targetPushV - curBv) * 0.42;
               b.vx += nx * dv;
               b.vz += nz * dv;
+              // Off-center push rotates the pushed robot around its hooked wheel/corner!
+              b.omega = Math.max(-7, Math.min(7, b.omega + rBxN * dv * 14));
             }
-            // Pusher feels the heavy weight of the other 128g robot!
             const curAv = a.vx * nx + a.vz * nz;
             if (curAv > targetPushV) {
               const slow = (curAv - targetPushV) * 0.45;
               a.vx -= nx * slow;
               a.vz -= nz * slow;
             }
-          } else if (pushB > 0.12 && pushB > pushA) {
-            const targetPushV = Math.min(0.16, (pushB - pushA) * 0.15);
+          } else if (pushB > 0.10 && pushB > pushA) {
+            const targetPushV = Math.min(0.18, (pushB - pushA) * 0.17);
             const curAv = -(a.vx * nx + a.vz * nz);
             if (curAv < targetPushV) {
-              const dv = (targetPushV - curAv) * 0.35;
+              const dv = (targetPushV - curAv) * 0.42;
               a.vx -= nx * dv;
               a.vz -= nz * dv;
+              a.omega = Math.max(-7, Math.min(7, a.omega - rAxN * dv * 14));
             }
             const curBv = -(b.vx * nx + b.vz * nz);
             if (curBv > targetPushV) {
@@ -1070,8 +1157,8 @@
             }
           }
 
-          const limA = a.params.arenaHalfSize - R;
-          const limB = b.params.arenaHalfSize - R;
+          const limA = a.params.arenaHalfSize - 0.044;
+          const limB = b.params.arenaHalfSize - 0.044;
           a.x = Math.max(-limA, Math.min(limA, a.x));
           a.z = Math.max(-limA, Math.min(limA, a.z));
           b.x = Math.max(-limB, Math.min(limB, b.x));
@@ -1082,101 +1169,6 @@
         }
       }
 
-      // 2. Local <-> Remote (LAN multiplayer) robots
-      if (!remoteRobots || !remoteRobots.length) return lanHits;
-      for (let i = 0; i < localRobots.length; i++) {
-        const a = localRobots[i];
-        const invMA = 1 / Math.max(0.05, a.params.mass);
-        for (let j = 0; j < remoteRobots.length; j++) {
-          const r = remoteRobots[j];
-          if (Math.abs((a.y || 0) - (r.y || 0)) > 0.075) continue;
-
-          let dx = r.x - a.x;
-          let dz = r.z - a.z;
-          let distSq = dx * dx + dz * dz;
-          if (distSq >= minDistSq) continue;
-
-          if (distSq < 1e-10) { dx = 0.001; dz = 0; distSq = 1e-6; }
-          const dist = Math.sqrt(distSq);
-          const nx = dx / dist;
-          const nz = dz / dist;
-          const pen = minDist - dist;
-
-          const aVelIntoR = a.vx * nx + a.vz * nz;
-          const pushA = Math.max(0, driveForceAlong(a, nx, nz));
-
-          // Wheelie climb-over onto remote robot!
-          if (isNoseLifted(a, r.y) && (aVelIntoR > 0.05 || pushA > 0.25)) {
-            const rideHeight = (r.y || 0) + Math.min(0.036, 0.012 + pen * 0.85);
-            if (a.y < rideHeight) {
-              a.y = rideHeight;
-              a.vy = Math.max(a.vy, 0.14);
-              a.grounded = false;
-            }
-            const s = Math.sin(a.theta || 0);
-            const c = Math.cos(a.theta || 0);
-            const offCenter = nx * c - nz * s;
-            a.pitchVel -= 4.2 * Math.min(1, pen / 0.02 + 0.3);
-            a.rollVel += (offCenter >= 0 ? 1 : -1) * (4.5 + Math.abs(offCenter) * 6.5);
-            a.colliding = true;
-            continue;
-          }
-
-          const invMR = 1 / Math.max(0.05, r.mass || 0.1275);
-          const invSum = invMA + invMR;
-
-          // Realistic separation: pusher slows down naturally against the 128g opponent
-          const localBack = pushA > 0.12 ? 0.42 : 0.60;
-          a.x -= nx * pen * localBack;
-          a.z -= nz * pen * localBack;
-
-          const rvx = (r.vx || 0) - a.vx;
-          const rvz = (r.vz || 0) - a.vz;
-          const vn = rvx * nx + rvz * nz;
-          if (vn < 0) {
-            const jImp = -(1 + restitution) * vn / invSum;
-            a.vx -= jImp * invMA * nx * 0.8;
-            a.vz -= jImp * invMA * nz * 0.8;
-            const vt = rvx * (-nz) + rvz * nx;
-            a.omega -= Math.max(-2.2, Math.min(2.2, vt * 5.0)) * (invMA / invSum);
-          }
-
-          // Slow pusher to realistic pushing speed (~0.14 m/s) and send gentle realistic push to remote PC
-          if (pushA > 0.10 || pen > 0.002) {
-            const targetPushV = Math.min(0.15, Math.max(0.04, pushA * 0.14));
-            const curAv = a.vx * nx + a.vz * nz;
-            if (curAv > targetPushV) {
-              const slow = (curAv - targetPushV) * 0.5;
-              a.vx -= nx * slow;
-              a.vz -= nz * slow;
-            }
-            const pushDx = nx * Math.min(0.008, pen * 0.55);
-            const pushDz = nz * Math.min(0.008, pen * 0.55);
-            // Apply immediate local push to remote robot's local MaqueenPhysics proxy (0 ms visual response!)
-            if (typeof r.applyExternalImpulse === 'function') {
-              r.applyExternalImpulse(nx * targetPushV * 0.45, 0, nz * targetPushV * 0.45, 0, 0, pushDx, pushDz);
-            }
-            if (r._peerId) {
-              lanHits.push({
-                targetPeerId: r._peerId,
-                targetBoardId: r._boardId,
-                dx: pushDx,
-                dz: pushDz,
-                ix: nx * targetPushV * 0.45,
-                iy: 0,
-                iz: nz * targetPushV * 0.45,
-                dPitch: 0,
-                dRoll: 0
-              });
-            }
-          }
-
-          const limA = a.params.arenaHalfSize - R;
-          a.x = Math.max(-limA, Math.min(limA, a.x));
-          a.z = Math.max(-limA, Math.min(limA, a.z));
-          a.colliding = true;
-        }
-      }
       return lanHits;
     }
   }

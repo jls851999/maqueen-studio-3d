@@ -805,7 +805,15 @@
           mesh = new THREE.Mesh(geo, mat);
           mesh.castShadow = true;
           mesh.receiveShadow = true;
-          mesh.userData = { type: 'obstacle', obstacleId: obs.id, sig };
+          mesh.userData = { type: 'obstacle', obstacleId: obs.id, obsType: obs.type, sig };
+          if (isDrivable && this.floorTexture) {
+            const overlay = this._buildRoadOverlay(obs);
+            if (overlay) {
+              overlay.userData = { type: 'obstacle', obstacleId: obs.id, obsType: obs.type, isRoadOverlay: true };
+              mesh.add(overlay);
+              mesh.userData.roadOverlay = overlay;
+            }
+          }
           this.scene.add(mesh);
           this.obstacleMeshes.set(obs.id, mesh);
         }
@@ -815,8 +823,97 @@
           : elevY + (obs.h || 0.10) * 0.5;
         mesh.position.set(obs.x, baseY, obs.z);
         mesh.rotation.y = obs.rot || 0;
+        if (mesh.userData.roadOverlay) {
+          this._updateRoadOverlayUVs(mesh.userData.roadOverlay, obs);
+        }
       }
       this._updateSelectionHelper();
+    }
+
+    /**
+     * Build a top road-surface mesh textured with the live track floor canvas so users can
+     * draw black lines directly ON TOP of bridges, ramps, prisms, and elevated platforms!
+     */
+    _buildRoadOverlay(obs) {
+      const w = Math.max(0.04, (obs.w || 0.24) - 0.016); // leave colorful bridge side rails visible
+      const hx = w * 0.5;
+      const eps = 0.0012;
+      const positions = [];
+
+      const addQuad = (z0, y0, z1, y1) => {
+        // Two triangles facing +Y
+        positions.push(
+          -hx, y0 + eps, z0,
+          -hx, y1 + eps, z1,
+          +hx, y1 + eps, z1,
+          -hx, y0 + eps, z0,
+          +hx, y1 + eps, z1,
+          +hx, y0 + eps, z0
+        );
+      };
+
+      if (obs.type === 'bridge') {
+        const hz = (obs.d || 0.68) * 0.5;
+        const deckHalf = hz * 0.36;
+        const h = obs.h || 0.055;
+        addQuad(-hz, 0, -deckHalf, h);
+        addQuad(-deckHalf, h, +deckHalf, h);
+        addQuad(+deckHalf, h, +hz, 0);
+      } else if (obs.type === 'ramp') {
+        const hz = (obs.d || 0.34) * 0.5;
+        const h = obs.h || 0.050;
+        addQuad(-hz, 0, +hz, h);
+      } else if (obs.type === 'prism') {
+        const hz = (obs.d || 0.38) * 0.5;
+        const h = obs.h || 0.042;
+        addQuad(-hz, 0, 0, h);
+        addQuad(0, h, +hz, 0);
+      } else if (obs.type === 'platform') {
+        const hz = (obs.d || 0.32) * 0.5;
+        const halfH = (obs.h || 0.014) * 0.5;
+        addQuad(-hz, halfH, +hz, halfH);
+      } else {
+        return null;
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array((positions.length / 3) * 2), 2));
+      geo.computeVertexNormals();
+
+      const mat = new THREE.MeshStandardMaterial({
+        map: this.floorTexture,
+        roughness: 0.90,
+        metalness: 0.02,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    _updateRoadOverlayUVs(overlay, obs) {
+      const posAttr = overlay.geometry.attributes.position;
+      const uvAttr = overlay.geometry.attributes.uv;
+      const rot = obs.rot || 0;
+      const cosR = Math.cos(rot);
+      const sinR = Math.sin(rot);
+      const S = this.trackSurface.arenaSize || 2.0;
+      const halfS = S * 0.5;
+
+      for (let i = 0; i < posAttr.count; i++) {
+        const lx = posAttr.getX(i);
+        const lz = posAttr.getZ(i);
+        // Three.js rotation.y = rot: world (wx, wz) = obs + (lx*cos + lz*sin, -lx*sin + lz*cos)
+        const wx = obs.x + lx * cosR + lz * sinR;
+        const wz = obs.z - lx * sinR + lz * cosR;
+        const u = (wx + halfS) / S;
+        const v = 1 - (wz + halfS) / S;
+        uvAttr.setXY(i, u, v);
+      }
+      uvAttr.needsUpdate = true;
     }
 
     clearTrail() {
@@ -888,6 +985,22 @@
       this.pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
       this.pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
       this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+
+      // When drawing (brush/line/bezier/eraser), hit drivable 3D structures first so lines paint directly on bridges!
+      if (this.editorActive && (this.editorTool === 'brush' || this.editorTool === 'line' || this.editorTool === 'bezier' || this.editorTool === 'eraser')) {
+        const drivableMeshes = [];
+        for (const m of this.obstacleMeshes.values()) {
+          const t = m.userData && m.userData.obsType;
+          if (t === 'bridge' || t === 'ramp' || t === 'prism' || t === 'platform') {
+            drivableMeshes.push(m);
+          }
+        }
+        if (drivableMeshes.length) {
+          const hits = this.raycaster.intersectObjects(drivableMeshes, true);
+          if (hits.length) return hits[0].point;
+        }
+      }
+
       const hit = new THREE.Vector3();
       if (this.raycaster.ray.intersectPlane(this.groundPlane, hit)) {
         return hit;

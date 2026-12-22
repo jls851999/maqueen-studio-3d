@@ -1617,7 +1617,7 @@
       bindPhysSlider('sl-tau', 'val-tau', 'motorTau', v => v / 1000, v => `${v} ms`);
 
       document.getElementById('btn-reset-phys').addEventListener('click', () => {
-        const defaults = { 'sl-voltage': 4.5, 'sl-mass': 128, 'sl-grip': 0.55, 'sl-asym': 2.8, 'sl-deadzone': 24, 'sl-tau': 75 };
+        const defaults = { 'sl-voltage': 4.5, 'sl-mass': 128, 'sl-grip': 0.85, 'sl-asym': 2.8, 'sl-deadzone': 24, 'sl-tau': 75 };
         for (const [k, v] of Object.entries(defaults)) {
           const el = document.getElementById(k);
           el.value = v;
