@@ -411,8 +411,8 @@
         canvas.width = size;
         canvas.height = size;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        // Matte dark-ish road grey (luminance ~0.52 -> IR reads 1 = background; black line reads 0!)
-        ctx.fillStyle = '#7e8896';
+        // Matte dark asphalt grey (luminance ~0.45 -> IR reads 1 = background; black line reads 0!)
+        ctx.fillStyle = '#6b7482';
         ctx.fillRect(0, 0, size, size);
         // Subtle grip texture lines
         ctx.strokeStyle = 'rgba(255,255,255,0.06)';
@@ -466,7 +466,7 @@
       const pxPerM = entry.size / Math.max(0.1, avgDim);
       const ctx = entry.ctx;
       ctx.save();
-      ctx.strokeStyle = erase ? '#7e8896' : '#0b0d12';
+      ctx.strokeStyle = erase ? '#6b7482' : '#0b0d12';
       ctx.lineWidth = Math.max(4, (widthMm / 1000) * pxPerM);
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';

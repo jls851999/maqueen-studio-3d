@@ -876,13 +876,13 @@
           x: Math.round(p.x * 10000) / 10000,
           y: Math.round((p.y || 0) * 10000) / 10000,
           z: Math.round(p.z * 10000) / 10000,
-          theta: Math.round(p.theta * 1000) / 1000,
-          pi: Math.round((p.pitch || 0) * 100) / 100,
-          ro: Math.round((p.roll || 0) * 100) / 100,
-          fl: p.flipped ? 1 : 0,
+          qx: Math.round((p.qx || 0) * 10000) / 10000,
+          qy: Math.round((p.qy || 0) * 10000) / 10000,
+          qz: Math.round((p.qz || 0) * 10000) / 10000,
+          qw: Math.round((p.qw !== undefined ? p.qw : 1) * 10000) / 10000,
           vx: Math.round(p.vx * 1000) / 1000,
+          vy: Math.round((p.vy || 0) * 1000) / 1000,
           vz: Math.round(p.vz * 1000) / 1000,
-          omega: Math.round((p.omega || 0) * 1000) / 1000,
           cl: Math.round(p.cmdLeft || 0),
           cr: Math.round(p.cmdRight || 0)
         });
@@ -896,63 +896,44 @@
     }
 
     /**
-     * Called by the Arena Host whenever robots are colliding/pushing or flipped
-     * so BOTH screens converge to the exact same post-collision positions & upright/flipped state!
+     * Called by the Arena Host whenever robots are colliding/pushing, airborne, or flipped
+     * so BOTH screens converge to the exact same 3D pose & quaternion orientation!
      */
     broadcastCollisionSync(localRobotBoards) {
       if (!this.isArenaHost() || this.remoteRobots.size === 0) return;
       const now = performance.now();
-      let anyColliding = false;
-      let anyFlipped = false;
+      let anyEvent = false;
       for (const b of localRobotBoards) {
-        if (b.physics && b.physics.colliding) anyColliding = true;
-        if (b.physics && b.physics.flipped) anyFlipped = true;
+        if (b.physics && (b.physics.colliding || b.physics.flipped || !b.physics.grounded)) anyEvent = true;
       }
       for (const r of this.remoteRobots.values()) {
-        if (r.physics && r.physics.colliding) anyColliding = true;
-        if (r.physics && r.physics.flipped) anyFlipped = true;
+        if (r.physics && (r.physics.colliding || r.physics.flipped || !r.physics.grounded)) anyEvent = true;
       }
-      if (anyColliding || anyFlipped) this._lastCollisionMs = now;
-      if (!this._lastCollisionMs || now - this._lastCollisionMs > 450) return;
+      if (anyEvent) this._lastCollisionMs = now;
+      if (!this._lastCollisionMs || now - this._lastCollisionMs > 500) return;
       if (this._lastColSyncMs && now - this._lastColSyncMs < 75) return;
       this._lastColSyncMs = now;
 
       const states = [];
+      const pack = (ownerPeerId, boardId, p) => ({
+        ownerPeerId,
+        boardId,
+        x: Math.round(p.x * 10000) / 10000,
+        y: Math.round((p.y || 0) * 10000) / 10000,
+        z: Math.round(p.z * 10000) / 10000,
+        qx: Math.round((p.qx || 0) * 10000) / 10000,
+        qy: Math.round((p.qy || 0) * 10000) / 10000,
+        qz: Math.round((p.qz || 0) * 10000) / 10000,
+        qw: Math.round((p.qw !== undefined ? p.qw : 1) * 10000) / 10000,
+        vx: Math.round(p.vx * 1000) / 1000,
+        vy: Math.round((p.vy || 0) * 1000) / 1000,
+        vz: Math.round(p.vz * 1000) / 1000
+      });
       for (const b of localRobotBoards) {
-        if (!b.physics) continue;
-        const p = b.physics;
-        states.push({
-          ownerPeerId: this.peerId,
-          boardId: b.id,
-          x: Math.round(p.x * 10000) / 10000,
-          y: Math.round((p.y || 0) * 10000) / 10000,
-          z: Math.round(p.z * 10000) / 10000,
-          theta: Math.round(p.theta * 1000) / 1000,
-          pi: Math.round((p.pitch || 0) * 100) / 100,
-          ro: Math.round((p.roll || 0) * 100) / 100,
-          fl: p.flipped ? 1 : 0,
-          vx: Math.round(p.vx * 1000) / 1000,
-          vz: Math.round(p.vz * 1000) / 1000,
-          omega: Math.round((p.omega || 0) * 1000) / 1000
-        });
+        if (b.physics) states.push(pack(this.peerId, b.id, b.physics));
       }
       for (const r of this.remoteRobots.values()) {
-        if (!r.physics) continue;
-        const p = r.physics;
-        states.push({
-          ownerPeerId: r.peerId,
-          boardId: r.boardId,
-          x: Math.round(p.x * 10000) / 10000,
-          y: Math.round((p.y || 0) * 10000) / 10000,
-          z: Math.round(p.z * 10000) / 10000,
-          theta: Math.round(p.theta * 1000) / 1000,
-          pi: Math.round((p.pitch || 0) * 100) / 100,
-          ro: Math.round((p.roll || 0) * 100) / 100,
-          fl: p.flipped ? 1 : 0,
-          vx: Math.round(p.vx * 1000) / 1000,
-          vz: Math.round(p.vz * 1000) / 1000,
-          omega: Math.round((p.omega || 0) * 1000) / 1000
-        });
+        if (r.physics) states.push(pack(r.peerId, r.boardId, r.physics));
       }
 
       this._sendArena({
@@ -1306,75 +1287,54 @@
           }
 
           const predX = Math.max(-0.96, Math.min(0.96, r.x + (r.vx || 0) * leadSec));
+          const predY = Math.max(0, (r.y || 0) + (r.vy || 0) * leadSec);
           const predZ = Math.max(-0.96, Math.min(0.96, r.z + (r.vz || 0) * leadSec));
-          const predTheta = r.theta + (r.omega || 0) * leadSec;
-
           const dx = predX - p.x;
+          const dy = predY - (p.y || 0);
           const dz = predZ - p.z;
-          const dist = Math.hypot(dx, dz);
+          const dist = Math.hypot(dx, dy, dz);
 
-          // Sync upright / flipped orientation so BOTH PCs always agree!
-          if (r.fl !== undefined) {
-            const wantFlip = !!r.fl;
-            if (p.flipped !== wantFlip) {
-              p.flipped = wantFlip;
-              p.pitch = r.pi || 0;
-              p.roll = r.ro || 0;
-              p.pitchVel = 0;
-              p.rollVel = 0;
-            } else if (r.pi !== undefined && r.ro !== undefined) {
-              p.pitch += wrapA(r.pi - (p.pitch || 0)) * 0.35;
-              p.roll += wrapA(r.ro - (p.roll || 0)) * 0.35;
-            }
-          }
-
-          if (dist > 0.42) {
-            // Major teleport (e.g. Reset Pos) -> relocate cleanly
-            p.x = predX; p.y = r.y || 0; p.z = predZ;
-            p.theta = predTheta;
-            p.vx = r.vx || 0; p.vz = r.vz || 0; p.omega = r.omega || 0;
-            entry.errX = entry.errY = entry.errZ = entry.errTheta = 0;
+          if (dist > 0.40 && typeof p.setQuaternionPose === 'function') {
+            p.setQuaternionPose(predX, predY, predZ, r.qx || 0, r.qy || 0, r.qz || 0, r.qw !== undefined ? r.qw : 1);
+            p.vx = r.vx || 0; p.vy = r.vy || 0; p.vz = r.vz || 0;
+            entry.targetPose = null;
           } else {
-            // Soft continuous convergence (eliminates 1cm / 1deg divergence silently with zero stutter!)
-            entry.errX = dx;
-            entry.errY = (r.y || 0) - (p.y || 0);
-            entry.errZ = dz;
-            entry.errTheta = wrapA(predTheta - p.theta);
+            entry.targetPose = {
+              x: predX, y: predY, z: predZ,
+              qx: r.qx, qy: r.qy, qz: r.qz, qw: r.qw,
+              t: now
+            };
           }
         }
         return;
       }
 
-      // Arena Host authoritative collision alignment: keeps BOTH robots & flip states identical on BOTH screens!
+      // Arena Host authoritative 6-DOF collision & flip alignment: keeps BOTH screens 100% locked!
       if (msg.type === 'col' && Array.isArray(msg.states) && !this.isArenaHost()) {
-        const wrapA = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
-        const leadSec = via === 'local' ? 0.005 : (via === 'p2p' ? 0.015 : 0.045);
+        const leadSec = via === 'local' ? 0.005 : (via === 'p2p' ? 0.015 : 0.040);
 
         for (const s of msg.states) {
           const predX = Math.max(-0.96, Math.min(0.96, s.x + (s.vx || 0) * leadSec));
+          const predY = Math.max(0, (s.y || 0) + (s.vy || 0) * leadSec);
           const predZ = Math.max(-0.96, Math.min(0.96, s.z + (s.vz || 0) * leadSec));
-          const predTheta = s.theta + (s.omega || 0) * leadSec;
 
           if (s.ownerPeerId === this.peerId) {
-            // Align our own local robot on Guest PC (including upright/flipped state!) to match Host
             if (this._localColErr) {
               this._localColErr.set(s.boardId, {
-                x: predX, y: s.y || 0, z: predZ, theta: predTheta,
-                pi: s.pi, ro: s.ro, fl: s.fl, t: now
+                x: predX, y: predY, z: predZ,
+                qx: s.qx, qy: s.qy, qz: s.qz, qw: s.qw,
+                t: now
               });
             }
           } else {
             const key = `net_${s.ownerPeerId}_${s.boardId}`;
             const entry = this.remoteRobots.get(key);
             if (entry && entry.physics) {
-              entry.errX = predX - entry.physics.x;
-              entry.errZ = predZ - entry.physics.z;
-              entry.errTheta = wrapA(predTheta - entry.physics.theta);
-              if (s.fl !== undefined) {
-                entry.physics.flipped = !!s.fl;
-                if (s.pi !== undefined) entry.physics.pitch = s.pi;
-                if (s.ro !== undefined) entry.physics.roll = s.ro;
-              }
+              entry.targetPose = {
+                x: predX, y: predY, z: predZ,
+                qx: s.qx, qy: s.qy, qz: s.qz, qw: s.qw,
+                t: now
+              };
             }
           }
         }
@@ -1395,73 +1355,71 @@
       }
     }
 
+    _blendPose(p, target, alpha) {
+      if (!p || !target || typeof p.setQuaternionPose !== 'function') return;
+      const nx = p.x + (target.x - p.x) * alpha;
+      const ny = Math.max(0, (p.y || 0) + (target.y - (p.y || 0)) * alpha);
+      const nz = p.z + (target.z - p.z) * alpha;
+
+      let tqx = target.qx !== undefined ? target.qx : (p.qx || 0);
+      let tqy = target.qy !== undefined ? target.qy : (p.qy || 0);
+      let tqz = target.qz !== undefined ? target.qz : (p.qz || 0);
+      let tqw = target.qw !== undefined ? target.qw : (p.qw !== undefined ? p.qw : 1);
+
+      // Shortest-hemisphere quaternion blend (never spins the long way around!)
+      const dot = (p.qx || 0) * tqx + (p.qy || 0) * tqy + (p.qz || 0) * tqz + (p.qw || 1) * tqw;
+      if (dot < 0) { tqx = -tqx; tqy = -tqy; tqz = -tqz; tqw = -tqw; }
+
+      const qx = (p.qx || 0) + (tqx - (p.qx || 0)) * alpha;
+      const qy = (p.qy || 0) + (tqy - (p.qy || 0)) * alpha;
+      const qz = (p.qz || 0) + (tqz - (p.qz || 0)) * alpha;
+      const qw = (p.qw !== undefined ? p.qw : 1) + (tqw - (p.qw !== undefined ? p.qw : 1)) * alpha;
+      p.setQuaternionPose(nx, ny, nz, qx, qy, qz, qw);
+    }
+
     /**
-     * Apply gentle Host collision & flip alignment to Guest's local robots (keeps both screens locked!).
+     * Apply gentle Host 6-DOF collision & flip alignment to Guest's local robots.
      */
     applyHostLocalAlignment(dt, localRobotBoards) {
       if (!this.inArena || this.isArenaHost() || !this._localColErr || this._localColErr.size === 0) return;
       const now = performance.now();
-      const k = 1 - Math.exp(-6.5 * dt);
-      const wrapA = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
+      const alpha = 1 - Math.exp(-7.5 * dt);
       for (const b of localRobotBoards) {
         const target = this._localColErr.get(b.id);
         if (!target || !b.physics) continue;
-        if (now - target.t > 380) {
+        if (now - target.t > 420) {
           this._localColErr.delete(b.id);
           continue;
         }
-        const p = b.physics;
-        p.x += (target.x - p.x) * k;
-        p.z += (target.z - p.z) * k;
-        p.theta += wrapA(target.theta - p.theta) * k;
-        if (target.fl !== undefined) {
-          const wantFlip = !!target.fl;
-          if (p.flipped !== wantFlip) {
-            p.flipped = wantFlip;
-            p.pitch = target.pi || 0;
-            p.roll = target.ro || 0;
-            p.pitchVel = 0;
-            p.rollVel = 0;
-          } else if (target.pi !== undefined && target.ro !== undefined) {
-            p.pitch += wrapA(target.pi - (p.pitch || 0)) * k;
-            p.roll += wrapA(target.ro - (p.roll || 0)) * k;
-          }
-        }
+        this._blendPose(b.physics, target, alpha);
       }
     }
 
     /**
-     * Step every remote player's Shadow MaqueenPhysics at 240Hz / 60 FPS locally!
-     * Combines Shadow MicrobitRuntime + continuous soft coordinate convergence (ZERO rollback, <2cm sync!).
+     * Prepare remote Shadow robots for unified 240 Hz stepWorld and apply smooth 6-DOF drift convergence.
      */
-    stepInterpolation(dt, trackSurface = null, obstacles = null, allRobotsForSensors = null) {
-      if (!this.inArena || this.remoteRobots.size === 0) return;
-
+    prepareRemoteRobotsForStep() {
+      if (!this.inArena) return;
       for (const r of this.remoteRobots.values()) {
-        const p = r.physics;
-        if (!p) continue;
-
-        if (typeof p.step === 'function') {
-          const isRunning = !!(r.runtime && r.runtime.running);
-          if (isRunning) {
-            p.step(dt, trackSurface, obstacles, allRobotsForSensors);
-          } else {
-            p.stepPassive(dt, trackSurface, obstacles, allRobotsForSensors);
-          }
-          if (trackSurface) {
-            p.updateSensors(trackSurface, obstacles, allRobotsForSensors);
-          }
+        if (!r.physics) continue;
+        const isRunning = !!(r.runtime && r.runtime.running);
+        if (!isRunning && typeof r.physics.stopMotor === 'function') {
+          r.physics.stopMotor(2);
         }
+      }
+    }
 
-        // Smooth continuous convergence (eliminates drift silently at 60 FPS without ever stepping!)
-        if (r.errX || r.errY || r.errZ || r.errTheta) {
-          const bleed = 1 - Math.exp(-6.0 * dt);
-          const rem = 1 - bleed;
-          if (r.errX) { p.x += r.errX * bleed; r.errX *= rem; if (Math.abs(r.errX) < 1e-4) r.errX = 0; }
-          if (r.errY) { p.y = Math.max(0, (p.y || 0) + r.errY * bleed); r.errY *= rem; if (Math.abs(r.errY) < 1e-4) r.errY = 0; }
-          if (r.errZ) { p.z += r.errZ * bleed; r.errZ *= rem; if (Math.abs(r.errZ) < 1e-4) r.errZ = 0; }
-          if (r.errTheta) { p.theta += r.errTheta * bleed; r.errTheta *= rem; if (Math.abs(r.errTheta) < 1e-4) r.errTheta = 0; }
+    stepInterpolation(dt) {
+      if (!this.inArena || this.remoteRobots.size === 0) return;
+      const now = performance.now();
+      const alpha = 1 - Math.exp(-6.5 * dt);
+      for (const r of this.remoteRobots.values()) {
+        if (!r.physics || !r.targetPose) continue;
+        if (now - r.targetPose.t > 450) {
+          r.targetPose = null;
+          continue;
         }
+        this._blendPose(r.physics, r.targetPose, alpha);
       }
     }
 

@@ -677,11 +677,13 @@
       } else if (!this.simPaused) {
         this.pauseSimulation();
       }
+      const stepRobots = [];
       for (const b of this.boards) {
         b.runtime.stepOnce();
-        if (b.physics) {
-          b.physics.step(1 / 60, this.trackSurface, this.trackSurface.obstacles);
-        }
+        if (b.physics) stepRobots.push(b.physics);
+      }
+      if (stepRobots.length) {
+        global.MaqueenPhysics.stepWorld(stepRobots, 1 / 60, this.trackSurface, this.trackSurface.obstacles, stepRobots);
       }
     }
 
@@ -711,7 +713,12 @@
       for (const b of this.boards) {
         if (!b.physics) continue;
         const offset = robotIdx * 0.14;
-        b.physics.reset(sp.x + lateralOffset, sp.z - offset, sp.theta);
+        const rx = sp.x + lateralOffset;
+        const rz = sp.z - offset;
+        const ry = global.MaqueenPhysics.getSurfaceTopAt
+          ? global.MaqueenPhysics.getSurfaceTopAt(rx, rz, this.trackSurface.obstacles) + 0.002
+          : 0;
+        b.physics.reset(rx, rz, sp.theta, ry);
         b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
         robotIdx++;
       }
@@ -870,13 +877,15 @@
       const b = this.getBoard(robotId);
       if (!b || !b.physics) return;
       if (shiftKey) {
-        b.physics.theta = Math.atan2(wx - b.physics.x, wz - b.physics.z);
+        const ang = Math.atan2(wx - b.physics.x, wz - b.physics.z);
+        b.physics.setPose(b.physics.x, Math.max(0, b.physics.y || 0), b.physics.z, ang);
       } else {
-        b.physics.x = Math.max(-0.92, Math.min(0.92, wx));
-        b.physics.z = Math.max(-0.92, Math.min(0.92, wz));
-        b.physics.vx = 0;
-        b.physics.vz = 0;
-        b.physics.omega = 0;
+        const nx = Math.max(-0.92, Math.min(0.92, wx));
+        const nz = Math.max(-0.92, Math.min(0.92, wz));
+        const ny = global.MaqueenPhysics.getSurfaceTopAt
+          ? global.MaqueenPhysics.getSurfaceTopAt(nx, nz, this.trackSurface.obstacles) + 0.003
+          : 0.002;
+        b.physics.setPose(nx, ny, nz, b.physics.theta);
       }
       b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
     }
@@ -884,7 +893,7 @@
     _onRotateRobot(robotId, deltaAngle) {
       const b = this.getBoard(robotId);
       if (!b || !b.physics) return;
-      b.physics.theta += deltaAngle;
+      b.physics.setPose(b.physics.x, Math.max(0, b.physics.y || 0), b.physics.z, b.physics.theta + deltaAngle);
       b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
     }
 
@@ -2046,40 +2055,40 @@
       const gpBoard = this.getGamepadBoard();
       this.gamepadUI.update(gpBoard ? gpBoard.runtime.state : null);
 
-      // 2. Step Physics for all robot boards (local AND remote Shadow micro:bit robots at 240Hz!)
+      // 2. Unified 240 Hz 6-DOF Rigid-Body Physics across ALL local + Shadow LAN robots simultaneously!
       const localRobotBoards = this.boards.filter(b => !!b.physics);
       const localPhysicsList = localRobotBoards.map(b => b.physics);
       const remotePhysicsList = this.multiplayer ? this.multiplayer.getRemotePhysicsList() : [];
       const allRobotsForSensors = localPhysicsList.concat(remotePhysicsList);
-
-      if (this.multiplayer) {
-        this.multiplayer.stepInterpolation(dt, this.trackSurface, this.trackSurface.obstacles, allRobotsForSensors);
-      }
-
       const inLanArena = !!(this.multiplayer && this.multiplayer.inArena);
-      for (const b of localRobotBoards) {
-        if (this.simRunning && !this.simPaused) {
-          b.physics.step(dt, this.trackSurface, this.trackSurface.obstacles, allRobotsForSensors);
-        } else if (inLanArena || Math.hypot(b.physics.vx, b.physics.vz) > 0.002 || (b.physics.y || 0) > 0.002 || Math.abs(b.physics.pitch || 0) > 0.02 || Math.abs(b.physics.roll || 0) > 0.02) {
-          // Even when stopped / not running, robot still obeys gravity, friction, and can be pushed!
-          b.physics.stepPassive(dt, this.trackSurface, this.trackSurface.obstacles, allRobotsForSensors);
+
+      if (!this.simPaused && allRobotsForSensors.length > 0) {
+        // Ensure stopped local/remote robots have motors off (still obey 3D gravity & can be pushed/flipped!)
+        if (!this.simRunning) {
+          for (const b of localRobotBoards) b.physics.stopMotor(2);
         }
+        if (this.multiplayer) {
+          this.multiplayer.prepareRemoteRobotsForStep();
+        }
+        global.MaqueenPhysics.stepWorld(
+          allRobotsForSensors,
+          dt,
+          this.trackSurface,
+          this.trackSurface.obstacles,
+          allRobotsForSensors
+        );
       }
 
-      // 2b. Unified first-class rigid-body collisions across ALL local + Shadow LAN robots!
-      // Arena Host aligns both screens during/after collisions so robots NEVER diverge!
-      if (!this.simPaused && allRobotsForSensors.length > 1) {
-        global.MaqueenPhysics.resolveRobotCollisions(allRobotsForSensors, []);
-      }
+      // 2b. Smooth 6-DOF LAN drift & Host collision/flip quaternion alignment
       if (this.multiplayer && inLanArena) {
+        this.multiplayer.stepInterpolation(dt);
         this.multiplayer.applyHostLocalAlignment(dt, localRobotBoards);
         this.multiplayer.broadcastCollisionSync(localRobotBoards);
       }
 
-      // 2c. Update sensors (including HC-SR04 ultrasonic detection of opponent robots!)
+      // 2c. Build 3D render list
       const robotRenderList = [];
       for (const b of localRobotBoards) {
-        b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles, allRobotsForSensors);
         robotRenderList.push({
           id: b.id,
           accentColor: b.accentColor,
