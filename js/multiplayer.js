@@ -488,12 +488,15 @@
         name: this.playerName,
         color: this.playerColor
       });
-      // Automatically open direct local-Wi-Fi WebRTC P2P channels with any peers already in the arena
-      for (const [pid, info] of this.discoveredPeers.entries()) {
-        if (info.inArena && info.via !== 'local') {
-          this._maybeStartRtc(pid);
+      // Give MQTT broker 350ms to register /sig subscription before initiating direct WebRTC P2P
+      setTimeout(() => {
+        if (!this.inArena) return;
+        for (const [pid, info] of this.discoveredPeers.entries()) {
+          if (info.inArena && info.via !== 'local') {
+            this._maybeStartRtc(pid);
+          }
         }
-      }
+      }, 350);
       this._notifyStatus();
     }
 
@@ -523,11 +526,28 @@
     }
 
     // =========================================================================
-    // Automatic Direct LAN WebRTC P2P DataChannel (50 Hz, ~2-5ms local Wi-Fi!)
+    // Automatic Direct LAN WebRTC P2P DataChannel (Bundled ICE + Trickle, 60 Hz)
     // =========================================================================
     _sendSig(msg) {
       if (!this._mqtt || !this._mqtt.connected) return;
       this._mqtt.publish(this._topicSig(), JSON.stringify(msg));
+    }
+
+    _waitIceGathering(pc, timeoutMs = 850) {
+      return new Promise((resolve) => {
+        if (!pc || pc.iceGatheringState === 'complete') return resolve();
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          pc.removeEventListener('icegatheringstatechange', onState);
+          resolve();
+        };
+        const onState = () => { if (pc.iceGatheringState === 'complete') finish(); };
+        const timer = setTimeout(finish, timeoutMs);
+        pc.addEventListener('icegatheringstatechange', onState);
+      });
     }
 
     _maybeStartRtc(remotePeerId) {
@@ -535,8 +555,7 @@
       const existing = this._rtcPeers.get(remotePeerId);
       if (existing) {
         if (existing.open) return;
-        // Retry automatically if WebRTC handshake got stuck (>4.5s) because signaling raced!
-        if (performance.now() - (existing.createdAt || 0) < 4500) return;
+        if (performance.now() - (existing.createdAt || 0) < 5500) return;
         this._closeRtcPeer(remotePeerId);
       }
       // Deterministic initiator: smaller peerId creates the WebRTC offer
@@ -548,13 +567,17 @@
     _createRtcConnection(remotePeerId, isInitiator) {
       this._closeRtcPeer(remotePeerId);
       const pc = new RTCPeerConnection({
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' }
+        ]
       });
-      const entry = { pc, dc: null, open: false, pendingIce: [], createdAt: performance.now() };
+      const entry = { pc, dc: null, open: false, pendingIce: [], sdpSent: false, createdAt: performance.now() };
       this._rtcPeers.set(remotePeerId, entry);
 
       pc.onicecandidate = (ev) => {
-        if (ev.candidate) {
+        // Trickle any late ICE candidates that arrive after bundled SDP was sent
+        if (ev.candidate && entry.sdpSent) {
           this._sendSig({
             type: 'sig-ice',
             from: this.peerId,
@@ -595,12 +618,15 @@
         attachDc(dc);
         pc.createOffer()
           .then((offer) => pc.setLocalDescription(offer))
+          .then(() => this._waitIceGathering(pc, 850))
           .then(() => {
+            if (this._rtcPeers.get(remotePeerId) !== entry) return;
+            entry.sdpSent = true;
             this._sendSig({
               type: 'sig-offer',
               from: this.peerId,
               to: remotePeerId,
-              sdp: pc.localDescription
+              sdp: pc.localDescription.toJSON ? pc.localDescription.toJSON() : pc.localDescription
             });
           })
           .catch(() => this._closeRtcPeer(remotePeerId));
@@ -622,11 +648,14 @@
           }
           const ans = await entry.pc.createAnswer();
           await entry.pc.setLocalDescription(ans);
+          await this._waitIceGathering(entry.pc, 850);
+          if (this._rtcPeers.get(remotePeerId) !== entry) return;
+          entry.sdpSent = true;
           this._sendSig({
             type: 'sig-answer',
             from: this.peerId,
             to: remotePeerId,
-            sdp: entry.pc.localDescription
+            sdp: entry.pc.localDescription.toJSON ? entry.pc.localDescription.toJSON() : entry.pc.localDescription
           });
         } else if (msg.type === 'sig-answer' && msg.sdp) {
           const entry = this._rtcPeers.get(remotePeerId);
@@ -686,7 +715,6 @@
         this._mqtt.publish(this._topicPresence(), JSON.stringify(msg));
       }
       if (this.inArena) {
-        // Keep trying to upgrade any LAN arena peer to direct 60 Hz WebRTC P2P
         for (const [pid, info] of this.discoveredPeers.entries()) {
           if (info.inArena && info.via !== 'local') {
             this._maybeStartRtc(pid);
@@ -737,7 +765,7 @@
         const allHaveP2P = remoteLanArenaPeers > 0 && p2pSent >= remoteLanArenaPeers;
         if (!highFreqPose || !allHaveP2P) {
           const now = performance.now();
-          if (!highFreqPose || now - this._lastMqttPoseMs >= 28) {
+          if (!highFreqPose || now - this._lastMqttPoseMs >= 33) {
             this._lastMqttPoseMs = now;
             this._mqtt.publish(this._topicArena(), serialized);
           }
@@ -746,8 +774,8 @@
     }
 
     /**
-     * Broadcast local robots' compact 3D poses at 60 Hz over direct P2P (or ~35 Hz MQTT fallback).
-     * Heavy metadata (5x5 LEDs, neopixels, name) is only attached every 200ms to keep packets tiny (~90B)!
+     * Broadcast local robots' motor commands + authoritative 3D pose (Fortnite-style netcode!).
+     * Receiving PCs simulate the remote robot's REAL 240Hz MaqueenPhysics locally at 60 FPS!
      */
     broadcastLocalRobots(robotBoards, force = false) {
       if (robotBoards) this._lastLocalRobotBoards = robotBoards;
@@ -756,7 +784,7 @@
       if (!boards || !boards.length) return;
 
       const now = performance.now();
-      const intervalMs = this._getOpenP2PCount() > 0 ? 16 : 28;
+      const intervalMs = this._getOpenP2PCount() > 0 ? 16 : 33;
       if (!force && now - this._lastBroadcastMs < intervalMs) return;
       this._lastBroadcastMs = now;
 
@@ -769,6 +797,8 @@
         const p = b.physics;
         const item = {
           boardId: b.id,
+          cl: Math.round(p.cmdLeft || 0),
+          cr: Math.round(p.cmdRight || 0),
           x: Math.round(p.x * 10000) / 10000,
           y: Math.round((p.y || 0) * 10000) / 10000,
           z: Math.round(p.z * 10000) / 10000,
@@ -779,9 +809,7 @@
           omega: Math.round((p.omega || 0) * 1000) / 1000,
           pitch: Math.round((p.pitch || 0) * 1000) / 1000,
           roll: Math.round((p.roll || 0) * 1000) / 1000,
-          flipped: !!p.flipped,
-          wheelAngleL: Math.round(p.wheelAngleL * 100) / 100,
-          wheelAngleR: Math.round(p.wheelAngleR * 100) / 100
+          flipped: !!p.flipped
         };
         if (includeMeta) {
           item.name = `${this.playerName} · ${b.name}`;
@@ -985,63 +1013,72 @@
           const existing = this.remoteRobots.get(key);
           const mbState = { leds: r.leds ? new Uint8Array(r.leds) : new Uint8Array(25) };
 
-          const snap = {
+          const auth = {
             t: now,
+            cl: r.cl || 0,
+            cr: r.cr || 0,
             x: r.x, y: r.y || 0, z: r.z,
             theta: r.theta,
+            vx: r.vx || 0, vy: r.vy || 0, vz: r.vz || 0,
+            omega: r.omega || 0,
             pitch: r.pitch || 0,
             roll: r.roll || 0,
-            wheelAngleL: r.wheelAngleL || 0,
-            wheelAngleR: r.wheelAngleR || 0
+            flipped: !!r.flipped
           };
 
           if (!existing) {
-            const physLike = {
-              _peerId: msg.peerId,
-              _boardId: r.boardId,
-              x: r.x, y: r.y || 0, z: r.z, theta: r.theta,
-              vx: r.vx || 0, vy: r.vy || 0, vz: r.vz || 0, omega: r.omega || 0,
-              pitch: r.pitch || 0, roll: r.roll || 0, flipped: !!r.flipped,
-              wheelAngleL: r.wheelAngleL || 0, wheelAngleR: r.wheelAngleR || 0,
-              mass: r.mass || 0.1275,
-              ledLeft: !!r.ledLeft, ledRight: !!r.ledRight,
-              irLeft: r.irLeft ?? 1, irRight: r.irRight ?? 1,
-              neopixels: r.neopixels || [0, 0, 0, 0],
-              servo1: r.servo1 ?? 90, servo2: r.servo2 ?? 90,
-              ultrasonicCm: 500, ultrasonicHitPoint: null
-            };
+            // Instantiate a REAL 240Hz MaqueenPhysics engine for this remote robot!
+            // Your PC simulates it smoothly at 60 FPS locally using its live motor commands!
+            const phys = global.MaqueenPhysics ? new global.MaqueenPhysics() : {};
+            if (typeof phys.reset === 'function') {
+              phys.reset(r.x, r.z, r.theta);
+            } else {
+              phys.x = r.x; phys.z = r.z; phys.theta = r.theta;
+            }
+            phys._peerId = msg.peerId;
+            phys._boardId = r.boardId;
+            phys.y = r.y || 0;
+            phys.vx = r.vx || 0; phys.vy = r.vy || 0; phys.vz = r.vz || 0;
+            phys.omega = r.omega || 0;
+            phys.pitch = r.pitch || 0; phys.roll = r.roll || 0;
+            phys.flipped = !!r.flipped;
+            phys.cmdLeft = r.cl || 0;
+            phys.cmdRight = r.cr || 0;
+            phys.brakeLeft = (phys.cmdLeft === 0);
+            phys.brakeRight = (phys.cmdRight === 0);
+            if (r.mass && phys.params) phys.params.mass = r.mass;
+            if (r.ledLeft !== undefined) phys.ledLeft = !!r.ledLeft;
+            if (r.ledRight !== undefined) phys.ledRight = !!r.ledRight;
+            if (r.neopixels) phys.neopixels = r.neopixels;
+            if (r.servo1 !== undefined) phys.servo1 = r.servo1;
+            if (r.servo2 !== undefined) phys.servo2 = r.servo2;
+
             this.remoteRobots.set(key, {
               id: key,
               peerId: msg.peerId,
               boardId: r.boardId,
               name: r.name || 'Robot distant',
               accentColor: r.accentColor || 0xec4899,
-              physics: physLike,
-              snapshots: [snap],
+              physics: phys,
+              auth,
+              errX: 0, errY: 0, errZ: 0, errTheta: 0, errPitch: 0, errRoll: 0,
               mbState,
               lastSeen: now
             });
           } else {
             if (r.name) existing.name = r.name;
             if (r.accentColor !== undefined) existing.accentColor = r.accentColor;
-            if (!existing.snapshots) existing.snapshots = [];
-            // Deduplicate identical timestamps (e.g. arrived via both BroadcastChannel & MQTT)
-            const lastSnap = existing.snapshots[existing.snapshots.length - 1];
-            if (!lastSnap || now - lastSnap.t >= 6) {
-              existing.snapshots.push(snap);
-              if (existing.snapshots.length > 10) existing.snapshots.shift();
-            } else {
-              existing.snapshots[existing.snapshots.length - 1] = snap;
-            }
+            existing.auth = auth;
             if (r.leds) existing.mbState = mbState;
             existing.lastSeen = now;
+
             const ep = existing.physics;
-            ep.vx = r.vx || 0;
-            ep.vy = r.vy || 0;
-            ep.vz = r.vz || 0;
-            ep.omega = r.omega || 0;
-            ep.flipped = !!r.flipped;
-            if (r.mass !== undefined) ep.mass = r.mass;
+            // Apply remote player's live motor commands immediately to our local 240Hz physics!
+            ep.cmdLeft = r.cl || 0;
+            ep.cmdRight = r.cr || 0;
+            ep.brakeLeft = (ep.cmdLeft === 0);
+            ep.brakeRight = (ep.cmdRight === 0);
+            if (r.mass !== undefined && ep.params) ep.params.mass = r.mass;
             if (r.ledLeft !== undefined) ep.ledLeft = !!r.ledLeft;
             if (r.ledRight !== undefined) ep.ledRight = !!r.ledRight;
             if (r.irLeft !== undefined) ep.irLeft = r.irLeft;
@@ -1049,6 +1086,34 @@
             if (r.neopixels !== undefined) ep.neopixels = r.neopixels;
             if (r.servo1 !== undefined) ep.servo1 = r.servo1;
             if (r.servo2 !== undefined) ep.servo2 = r.servo2;
+
+            // Compute drift error ONCE on fresh packet arrival; bleed it off smoothly over ~120ms!
+            const wrapA = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
+            const dx = r.x - ep.x;
+            const dz = r.z - ep.z;
+            if (dx * dx + dz * dz > 0.36) {
+              // Owner clicked Reset Pos -> relocate cleanly
+              ep.x = r.x; ep.y = r.y || 0; ep.z = r.z;
+              ep.theta = r.theta;
+              ep.vx = r.vx || 0; ep.vy = r.vy || 0; ep.vz = r.vz || 0;
+              ep.omega = r.omega || 0;
+              ep.pitch = r.pitch || 0; ep.roll = r.roll || 0;
+              ep.flipped = !!r.flipped;
+              existing.errX = existing.errY = existing.errZ = existing.errTheta = existing.errPitch = existing.errRoll = 0;
+            } else {
+              existing.errX = dx;
+              existing.errY = (r.y || 0) - (ep.y || 0);
+              existing.errZ = dz;
+              existing.errTheta = wrapA(r.theta - ep.theta);
+              existing.errPitch = wrapA((r.pitch || 0) - (ep.pitch || 0));
+              existing.errRoll = wrapA((r.roll || 0) - (ep.roll || 0));
+              // Gently align velocities on fresh packet when not actively colliding
+              if (!ep.colliding) {
+                ep.vx += ((r.vx || 0) - ep.vx) * 0.35;
+                ep.vz += ((r.vz || 0) - ep.vz) * 0.35;
+                ep.omega += ((r.omega || 0) - ep.omega) * 0.35;
+              }
+            }
           }
         }
 
@@ -1079,71 +1144,32 @@
     }
 
     /**
-     * Pure smooth coordinate-grid sliding (buffered 2-point snapshot interpolation).
-     * NEVER teleports, NEVER overshoots — absorbs all Wi-Fi jitter for silky 60 FPS motion!
+     * Fortnite / Rocket League style client-side physics + smooth error-bleed reconciliation!
+     * Runs EVERY remote robot's REAL 240Hz MaqueenPhysics unimpeded at 60 FPS, while smoothly
+     * bleeding off any tiny drift computed on fresh packet arrival — ZERO stepping, ZERO tugging!
      */
-    stepInterpolation(dt) {
+    stepInterpolation(dt, trackSurface = null, obstacles = null) {
       if (!this.inArena || this.remoteRobots.size === 0) return;
-      const now = performance.now();
-      // 85ms jitter-absorbing playback buffer (invisible latency, completely eliminates Wi-Fi stutter!)
-      const renderTime = now - 85;
-      const glideAlpha = 1 - Math.exp(-18 * dt);
-
-      const wrapAngle = (a) => {
-        while (a > Math.PI) a -= Math.PI * 2;
-        while (a < -Math.PI) a += Math.PI * 2;
-        return a;
-      };
-      const lerpAngle = (a, b, u) => a + wrapAngle(b - a) * u;
 
       for (const r of this.remoteRobots.values()) {
-        const snaps = r.snapshots;
-        if (!snaps || !snaps.length || !r.physics) continue;
         const p = r.physics;
+        if (!p) continue;
 
-        // Find the two coordinate snapshots bracketing renderTime
-        let gx, gy, gz, gTheta, gPitch, gRoll, gWL, gWR;
-        const last = snaps[snaps.length - 1];
-
-        if (snaps.length === 1 || renderTime >= last.t) {
-          gx = last.x; gy = last.y; gz = last.z;
-          gTheta = last.theta; gPitch = last.pitch; gRoll = last.roll;
-          gWL = last.wheelAngleL; gWR = last.wheelAngleR;
-        } else if (renderTime <= snaps[0].t) {
-          const s0 = snaps[0];
-          gx = s0.x; gy = s0.y; gz = s0.z;
-          gTheta = s0.theta; gPitch = s0.pitch; gRoll = s0.roll;
-          gWL = s0.wheelAngleL; gWR = s0.wheelAngleR;
-        } else {
-          let s0 = snaps[0], s1 = last;
-          for (let i = 0; i < snaps.length - 1; i++) {
-            if (snaps[i].t <= renderTime && snaps[i + 1].t >= renderTime) {
-              s0 = snaps[i];
-              s1 = snaps[i + 1];
-              break;
-            }
-          }
-          const span = Math.max(1, s1.t - s0.t);
-          const u = Math.max(0, Math.min(1, (renderTime - s0.t) / span));
-          gx = s0.x + (s1.x - s0.x) * u;
-          gy = s0.y + (s1.y - s0.y) * u;
-          gz = s0.z + (s1.z - s0.z) * u;
-          gTheta = lerpAngle(s0.theta, s1.theta, u);
-          gPitch = lerpAngle(s0.pitch, s1.pitch, u);
-          gRoll = lerpAngle(s0.roll, s1.roll, u);
-          gWL = s0.wheelAngleL + (s1.wheelAngleL - s0.wheelAngleL) * u;
-          gWR = s0.wheelAngleR + (s1.wheelAngleR - s0.wheelAngleR) * u;
+        // 1. Run REAL local 240Hz physics (motors, tires, wheels, gravity, ramps, inertia) at 60 FPS!
+        if (typeof p.step === 'function') {
+          p.step(dt, trackSurface, obstacles);
         }
 
-        // Pure continuous glide — NEVER teleports!
-        p.x += (gx - p.x) * glideAlpha;
-        p.y += (gy - (p.y || 0)) * glideAlpha;
-        p.z += (gz - p.z) * glideAlpha;
-        p.theta += wrapAngle(gTheta - p.theta) * glideAlpha;
-        p.pitch += wrapAngle(gPitch - (p.pitch || 0)) * glideAlpha;
-        p.roll += wrapAngle(gRoll - (p.roll || 0)) * glideAlpha;
-        p.wheelAngleL += (gWL - (p.wheelAngleL || 0)) * glideAlpha;
-        p.wheelAngleR += (gWR - (p.wheelAngleR || 0)) * glideAlpha;
+        // 2. Smoothly bleed off drift error computed when the latest packet arrived (never tugs backward!)
+        const bleed = p.colliding ? (1 - Math.exp(-4.0 * dt)) : (1 - Math.exp(-10.0 * dt));
+        const rem = 1 - bleed;
+
+        if (r.errX) { p.x += r.errX * bleed; r.errX *= rem; if (Math.abs(r.errX) < 1e-4) r.errX = 0; }
+        if (r.errY) { p.y = Math.max(0, (p.y || 0) + r.errY * bleed); r.errY *= rem; if (Math.abs(r.errY) < 1e-4) r.errY = 0; }
+        if (r.errZ) { p.z += r.errZ * bleed; r.errZ *= rem; if (Math.abs(r.errZ) < 1e-4) r.errZ = 0; }
+        if (r.errTheta) { p.theta += r.errTheta * bleed; r.errTheta *= rem; if (Math.abs(r.errTheta) < 1e-4) r.errTheta = 0; }
+        if (r.errPitch) { p.pitch = (p.pitch || 0) + r.errPitch * bleed; r.errPitch *= rem; if (Math.abs(r.errPitch) < 1e-4) r.errPitch = 0; }
+        if (r.errRoll) { p.roll = (p.roll || 0) + r.errRoll * bleed; r.errRoll *= rem; if (Math.abs(r.errRoll) < 1e-4) r.errRoll = 0; }
       }
     }
 

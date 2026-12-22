@@ -1099,6 +1099,10 @@
             }
             const pushDx = nx * Math.min(0.008, pen * 0.55);
             const pushDz = nz * Math.min(0.008, pen * 0.55);
+            // Apply immediate local push to remote robot's local MaqueenPhysics proxy (0 ms visual response!)
+            if (typeof r.applyExternalImpulse === 'function') {
+              r.applyExternalImpulse(nx * targetPushV * 0.45, 0, nz * targetPushV * 0.45, 0, 0, pushDx, pushDz);
+            }
             if (r._peerId) {
               lanHits.push({
                 targetPeerId: r._peerId,

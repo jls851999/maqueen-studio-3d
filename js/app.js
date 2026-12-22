@@ -1744,8 +1744,8 @@
       const gpBoard = this.getGamepadBoard();
       this.gamepadUI.update(gpBoard ? gpBoard.runtime.state : null);
 
-      // 2. Step Physics for all robot boards (when running & unpaused)
-      if (this.multiplayer) this.multiplayer.stepInterpolation(dt);
+      // 2. Step Physics for all robot boards (local AND remote client-side 240Hz physics!)
+      if (this.multiplayer) this.multiplayer.stepInterpolation(dt, this.trackSurface, this.trackSurface.obstacles);
       const localRobotBoards = this.boards.filter(b => !!b.physics);
       const localPhysicsList = localRobotBoards.map(b => b.physics);
       const remotePhysicsList = this.multiplayer ? this.multiplayer.getRemotePhysicsList() : [];
