@@ -315,6 +315,8 @@
       this._radioSeq = 0;
 
       // Callbacks
+      this.radioBus = callbacks.radioBus || null;
+      this.getLocalShadowSnapshot = callbacks.getLocalShadowSnapshot || null;
       this.onRemoteRadio = callbacks.onRemoteRadio || null;
       this.onStatusChange = callbacks.onStatusChange || null;
       this.onRemoteRobotRemoved = callbacks.onRemoteRobotRemoved || null;
@@ -327,6 +329,8 @@
 
       this._lastBroadcastMs = 0;
       this._lastMqttPoseMs = 0;
+      this._lastRadioSig = '';
+      this._lastRadioMs = 0;
       this._bc = null;
       this._mqtt = null;
 
@@ -518,10 +522,21 @@
       this._notifyStatus();
     }
 
+    _destroyRemoteEntry(key) {
+      const entry = this.remoteRobots.get(key);
+      if (entry && entry.runtime) {
+        try { entry.runtime.stop(); } catch (_) {}
+        if (this.radioBus) {
+          try { this.radioBus.unregister(entry.runtime); } catch (_) {}
+        }
+      }
+      this.remoteRobots.delete(key);
+      if (this.onRemoteRobotRemoved) this.onRemoteRobotRemoved(key);
+    }
+
     _clearAllRemoteRobots() {
       for (const key of Array.from(this.remoteRobots.keys())) {
-        this.remoteRobots.delete(key);
-        if (this.onRemoteRobotRemoved) this.onRemoteRobotRemoved(key);
+        this._destroyRemoteEntry(key);
       }
     }
 
@@ -774,8 +789,49 @@
     }
 
     /**
-     * Broadcast local robots' motor commands + authoritative 3D pose (Fortnite-style netcode!).
-     * Receiving PCs simulate the remote robot's REAL 240Hz MaqueenPhysics locally at 60 FPS!
+     * Broadcast our local robot board(s)' code + pose so the other PC spawns an exact hidden
+     * Shadow MicrobitRuntime + MaqueenPhysics running the EXACT SAME code locally (zero rollbacks!).
+     */
+    broadcastShadowSync(robotBoards, isRunning, action = 'sync') {
+      if (!this.inArena) return;
+      const boards = robotBoards || this._lastLocalRobotBoards;
+      if (!boards || !boards.length) return;
+      this._lastLocalRobotBoards = boards;
+
+      const list = [];
+      for (const b of boards) {
+        if (!b.physics) continue;
+        const p = b.physics;
+        list.push({
+          boardId: b.id,
+          name: `${this.playerName} · ${b.name}`,
+          accentColor: this.playerColor,
+          lang: b.lang || 'ts',
+          codeTs: b.codeTs || '',
+          codePy: b.codePy || '',
+          x: Math.round(p.x * 10000) / 10000,
+          y: Math.round((p.y || 0) * 10000) / 10000,
+          z: Math.round(p.z * 10000) / 10000,
+          theta: Math.round(p.theta * 1000) / 1000,
+          mass: p.params.mass
+        });
+      }
+
+      this._sendArena({
+        type: 'shadow',
+        action,
+        peerId: this.peerId,
+        name: this.playerName,
+        color: this.playerColor,
+        running: !!isRunning,
+        robots: list
+      }, false);
+    }
+
+    /**
+     * Lightweight drift-check beacon (ONLY every 1.2s — NO continuous pose rollbacks!).
+     * Since the other PC runs our exact Shadow micro:bit code + radio inputs at 240Hz,
+     * both robots stay naturally synchronized without ever rolling back!
      */
     broadcastLocalRobots(robotBoards, force = false) {
       if (robotBoards) this._lastLocalRobotBoards = robotBoards;
@@ -784,84 +840,43 @@
       if (!boards || !boards.length) return;
 
       const now = performance.now();
-      const intervalMs = this._getOpenP2PCount() > 0 ? 16 : 33;
-      if (!force && now - this._lastBroadcastMs < intervalMs) return;
+      if (!force && now - this._lastBroadcastMs < 1200) return;
       this._lastBroadcastMs = now;
-
-      const includeMeta = force || !this._lastMetaMs || (now - this._lastMetaMs >= 200);
-      if (includeMeta) this._lastMetaMs = now;
 
       const list = [];
       for (const b of boards) {
         if (!b.physics) continue;
         const p = b.physics;
-        const item = {
+        list.push({
           boardId: b.id,
-          cl: Math.round(p.cmdLeft || 0),
-          cr: Math.round(p.cmdRight || 0),
+          name: `${this.playerName} · ${b.name}`,
+          accentColor: this.playerColor,
           x: Math.round(p.x * 10000) / 10000,
           y: Math.round((p.y || 0) * 10000) / 10000,
           z: Math.round(p.z * 10000) / 10000,
-          theta: Math.round(p.theta * 1000) / 1000,
-          vx: Math.round(p.vx * 1000) / 1000,
-          vy: Math.round((p.vy || 0) * 1000) / 1000,
-          vz: Math.round(p.vz * 1000) / 1000,
-          omega: Math.round((p.omega || 0) * 1000) / 1000,
-          pitch: Math.round((p.pitch || 0) * 1000) / 1000,
-          roll: Math.round((p.roll || 0) * 1000) / 1000,
-          flipped: !!p.flipped
-        };
-        if (includeMeta) {
-          item.name = `${this.playerName} · ${b.name}`;
-          item.accentColor = this.playerColor;
-          item.mass = p.params.mass;
-          item.ledLeft = p.ledLeft;
-          item.ledRight = p.ledRight;
-          item.irLeft = p.irLeft;
-          item.irRight = p.irRight;
-          item.neopixels = p.neopixels;
-          item.servo1 = p.servo1;
-          item.servo2 = p.servo2;
-          item.leds = b.runtime && b.runtime.state ? Array.from(b.runtime.state.leds) : null;
-        }
-        list.push(item);
+          theta: Math.round(p.theta * 1000) / 1000
+        });
       }
 
       this._sendArena({
-        type: 'robots',
+        type: 'drift',
         peerId: this.peerId,
         robots: list
       }, true);
     }
 
     /**
-     * Send a real-time sumo push / climb impulse when our local robot pushes a remote robot!
-     */
-    sendCombatHit(hit) {
-      if (!this.inArena || !hit) return;
-      const now = performance.now();
-      if (this._lastHitSentMs && now - this._lastHitSentMs < 30) return;
-      this._lastHitSentMs = now;
-      this._sendArena({
-        type: 'hit',
-        peerId: this.peerId,
-        targetPeerId: hit.targetPeerId,
-        targetBoardId: hit.targetBoardId,
-        dx: Math.round((hit.dx || 0) * 10000) / 10000,
-        dz: Math.round((hit.dz || 0) * 10000) / 10000,
-        ix: Math.round((hit.ix || 0) * 1000) / 1000,
-        iy: Math.round((hit.iy || 0) * 1000) / 1000,
-        iz: Math.round((hit.iz || 0) * 1000) / 1000,
-        dPitch: Math.round((hit.dPitch || 0) * 1000) / 1000,
-        dRoll: Math.round((hit.dRoll || 0) * 1000) / 1000
-      }, false);
-    }
-
-    /**
-     * Forward a local micro:bit radio packet to other players in the LAN Arena.
+     * Send a local micro:bit radio packet to drive our Shadow micro:bit on the other PC instantly!
+     * Sends immediately (0 ms) whenever the value changes, and every 100ms for identical keepalives.
      */
     broadcastRadioPacket(sender, packet) {
       if (!this.inArena) return;
+      const now = performance.now();
+      const sig = `${sender.radioGroup}|${packet.kind}|${packet.name || ''}|${packet.value}`;
+      if (sig === this._lastRadioSig && now - this._lastRadioMs < 100) return;
+      this._lastRadioSig = sig;
+      this._lastRadioMs = now;
+
       const seqId = `${this.peerId}:${++this._radioSeq}`;
       this._sendArena({
         type: 'radio',
@@ -959,7 +974,11 @@
           via: via || 'lan'
         });
         if (via !== 'local') this._maybeStartRtc(msg.peerId);
-        this.broadcastLocalRobots(null, true);
+        // Reply immediately with our Shadow micro:bit code + pose so the new peer clones our robot!
+        if (this.getLocalShadowSnapshot) {
+          const snap = this.getLocalShadowSnapshot();
+          if (snap) this.broadcastShadowSync(snap.boards, snap.running, 'sync');
+        }
         this._notifyStatus();
         return;
       }
@@ -978,20 +997,18 @@
         return;
       }
 
-      if (msg.type === 'hit' && msg.targetPeerId === this.peerId && this.onRemoteHit) {
-        this.onRemoteHit(msg);
-        return;
-      }
-
-      if (msg.type === 'robots' && Array.isArray(msg.robots)) {
+      // =====================================================================
+      // SHADOW MICRO:BIT SYNC (Exact code clone running locally — ZERO rollback!)
+      // =====================================================================
+      if (msg.type === 'shadow' && Array.isArray(msg.robots)) {
         const prevRemoteCount = this.remoteRobots.size;
         let statusChanged = false;
         const existingPeer = this.discoveredPeers.get(msg.peerId);
         if (!existingPeer) {
           this.discoveredPeers.set(msg.peerId, {
             peerId: msg.peerId,
-            name: 'Joueur LAN',
-            color: (msg.robots[0] && msg.robots[0].accentColor) || 0xec4899,
+            name: msg.name || 'Joueur LAN',
+            color: msg.color || 0xec4899,
             inArena: true,
             lastSeen: now,
             via: via || 'lan'
@@ -1010,121 +1027,110 @@
         for (const r of msg.robots) {
           const key = `net_${msg.peerId}_${r.boardId}`;
           activeKeys.add(key);
-          const existing = this.remoteRobots.get(key);
-          const mbState = { leds: r.leds ? new Uint8Array(r.leds) : new Uint8Array(25) };
+          const lang = r.lang || 'ts';
+          const src = lang === 'py' ? (r.codePy || '') : (r.codeTs || '');
+          let entry = this.remoteRobots.get(key);
 
-          const auth = {
-            t: now,
-            cl: r.cl || 0,
-            cr: r.cr || 0,
-            x: r.x, y: r.y || 0, z: r.z,
-            theta: r.theta,
-            vx: r.vx || 0, vy: r.vy || 0, vz: r.vz || 0,
-            omega: r.omega || 0,
-            pitch: r.pitch || 0,
-            roll: r.roll || 0,
-            flipped: !!r.flipped
-          };
-
-          if (!existing) {
-            // Instantiate a REAL 240Hz MaqueenPhysics engine for this remote robot!
-            // Your PC simulates it smoothly at 60 FPS locally using its live motor commands!
+          if (!entry) {
             const phys = global.MaqueenPhysics ? new global.MaqueenPhysics() : {};
-            if (typeof phys.reset === 'function') {
-              phys.reset(r.x, r.z, r.theta);
-            } else {
-              phys.x = r.x; phys.z = r.z; phys.theta = r.theta;
-            }
+            if (typeof phys.reset === 'function') phys.reset(r.x, r.z, r.theta);
             phys._peerId = msg.peerId;
             phys._boardId = r.boardId;
             phys.y = r.y || 0;
-            phys.vx = r.vx || 0; phys.vy = r.vy || 0; phys.vz = r.vz || 0;
-            phys.omega = r.omega || 0;
-            phys.pitch = r.pitch || 0; phys.roll = r.roll || 0;
-            phys.flipped = !!r.flipped;
-            phys.cmdLeft = r.cl || 0;
-            phys.cmdRight = r.cr || 0;
-            phys.brakeLeft = (phys.cmdLeft === 0);
-            phys.brakeRight = (phys.cmdRight === 0);
             if (r.mass && phys.params) phys.params.mass = r.mass;
-            if (r.ledLeft !== undefined) phys.ledLeft = !!r.ledLeft;
-            if (r.ledRight !== undefined) phys.ledRight = !!r.ledRight;
-            if (r.neopixels) phys.neopixels = r.neopixels;
-            if (r.servo1 !== undefined) phys.servo1 = r.servo1;
-            if (r.servo2 !== undefined) phys.servo2 = r.servo2;
 
-            this.remoteRobots.set(key, {
+            let runtime = null;
+            if (global.MicrobitRuntime && this.radioBus) {
+              runtime = new global.MicrobitRuntime(
+                { id: key, name: r.name || 'Robot LAN', role: 'robot', physics: phys, gamepadState: null },
+                this.radioBus,
+                () => {}
+              );
+              runtime.isShadow = true;
+              runtime.shadowPeerId = msg.peerId;
+            }
+
+            entry = {
               id: key,
               peerId: msg.peerId,
               boardId: r.boardId,
-              name: r.name || 'Robot distant',
-              accentColor: r.accentColor || 0xec4899,
+              name: r.name || 'Robot LAN',
+              accentColor: r.accentColor || msg.color || 0xec4899,
               physics: phys,
-              auth,
-              errX: 0, errY: 0, errZ: 0, errTheta: 0, errPitch: 0, errRoll: 0,
-              mbState,
+              runtime,
+              mbState: runtime ? runtime.state : { leds: new Uint8Array(25) },
+              lastSrc: src,
+              lastLang: lang,
+              errX: 0, errZ: 0, errTheta: 0,
               lastSeen: now
-            });
+            };
+            this.remoteRobots.set(key, entry);
+
+            if (msg.running && runtime) {
+              runtime.start(src, lang);
+            }
           } else {
-            if (r.name) existing.name = r.name;
-            if (r.accentColor !== undefined) existing.accentColor = r.accentColor;
-            existing.auth = auth;
-            if (r.leds) existing.mbState = mbState;
-            existing.lastSeen = now;
+            entry.name = r.name || entry.name;
+            entry.accentColor = r.accentColor || entry.accentColor;
+            entry.lastSeen = now;
+            if (r.mass && entry.physics && entry.physics.params) entry.physics.params.mass = r.mass;
 
-            const ep = existing.physics;
-            // Apply remote player's live motor commands immediately to our local 240Hz physics!
-            ep.cmdLeft = r.cl || 0;
-            ep.cmdRight = r.cr || 0;
-            ep.brakeLeft = (ep.cmdLeft === 0);
-            ep.brakeRight = (ep.cmdRight === 0);
-            if (r.mass !== undefined && ep.params) ep.params.mass = r.mass;
-            if (r.ledLeft !== undefined) ep.ledLeft = !!r.ledLeft;
-            if (r.ledRight !== undefined) ep.ledRight = !!r.ledRight;
-            if (r.irLeft !== undefined) ep.irLeft = r.irLeft;
-            if (r.irRight !== undefined) ep.irRight = r.irRight;
-            if (r.neopixels !== undefined) ep.neopixels = r.neopixels;
-            if (r.servo1 !== undefined) ep.servo1 = r.servo1;
-            if (r.servo2 !== undefined) ep.servo2 = r.servo2;
+            const codeChanged = (src !== entry.lastSrc || lang !== entry.lastLang);
+            entry.lastSrc = src;
+            entry.lastLang = lang;
 
-            // Compute drift error ONCE on fresh packet arrival; bleed it off smoothly over ~120ms!
-            const wrapA = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
-            const dx = r.x - ep.x;
-            const dz = r.z - ep.z;
-            if (dx * dx + dz * dz > 0.36) {
-              // Owner clicked Reset Pos -> relocate cleanly
-              ep.x = r.x; ep.y = r.y || 0; ep.z = r.z;
-              ep.theta = r.theta;
-              ep.vx = r.vx || 0; ep.vy = r.vy || 0; ep.vz = r.vz || 0;
-              ep.omega = r.omega || 0;
-              ep.pitch = r.pitch || 0; ep.roll = r.roll || 0;
-              ep.flipped = !!r.flipped;
-              existing.errX = existing.errY = existing.errZ = existing.errTheta = existing.errPitch = existing.errRoll = 0;
-            } else {
-              existing.errX = dx;
-              existing.errY = (r.y || 0) - (ep.y || 0);
-              existing.errZ = dz;
-              existing.errTheta = wrapA(r.theta - ep.theta);
-              existing.errPitch = wrapA((r.pitch || 0) - (ep.pitch || 0));
-              existing.errRoll = wrapA((r.roll || 0) - (ep.roll || 0));
-              // Gently align velocities on fresh packet when not actively colliding
-              if (!ep.colliding) {
-                ep.vx += ((r.vx || 0) - ep.vx) * 0.35;
-                ep.vz += ((r.vz || 0) - ep.vz) * 0.35;
-                ep.omega += ((r.omega || 0) - ep.omega) * 0.35;
+            if (msg.action === 'reset') {
+              if (entry.physics && typeof entry.physics.reset === 'function') {
+                entry.physics.reset(r.x, r.z, r.theta);
+                entry.errX = entry.errZ = entry.errTheta = 0;
               }
+            } else if (msg.action === 'stop' || !msg.running) {
+              if (entry.runtime) entry.runtime.stop();
+              if (entry.physics) {
+                entry.physics.stopMotor(2);
+                entry.physics.vx = 0; entry.physics.vz = 0; entry.physics.omega = 0;
+              }
+            } else if (msg.action === 'start' || (msg.running && (codeChanged || (entry.runtime && !entry.runtime.running)))) {
+              if (msg.action === 'start' && entry.physics && typeof entry.physics.reset === 'function') {
+                // Sync starting pose cleanly when the other player presses Run
+                entry.physics.reset(r.x, r.z, r.theta);
+                entry.errX = entry.errZ = entry.errTheta = 0;
+              }
+              if (entry.runtime) entry.runtime.start(src, lang);
             }
           }
         }
 
         for (const [key, r] of this.remoteRobots.entries()) {
           if (r.peerId === msg.peerId && !activeKeys.has(key)) {
-            this.remoteRobots.delete(key);
-            if (this.onRemoteRobotRemoved) this.onRemoteRobotRemoved(key);
+            this._destroyRemoteEntry(key);
           }
         }
         if (statusChanged || this.remoteRobots.size !== prevRemoteCount) {
           this._notifyStatus();
+        }
+        return;
+      }
+
+      // Ultra-gentle drift check (ONLY nudges if drift > 10 cm — ZERO rollbacks during normal play!)
+      if (msg.type === 'drift' && Array.isArray(msg.robots)) {
+        const peer = this.discoveredPeers.get(msg.peerId);
+        if (peer) peer.lastSeen = now;
+        const wrapA = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
+        for (const r of msg.robots) {
+          const key = `net_${msg.peerId}_${r.boardId}`;
+          const entry = this.remoteRobots.get(key);
+          if (!entry || !entry.physics) continue;
+          entry.lastSeen = now;
+          const dx = r.x - entry.physics.x;
+          const dz = r.z - entry.physics.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 0.10) {
+            // Only apply a subtle gentle nudge if significant divergence accumulated
+            entry.errX = dx * 0.4;
+            entry.errZ = dz * 0.4;
+            entry.errTheta = wrapA(r.theta - entry.physics.theta) * 0.4;
+          }
         }
         return;
       }
@@ -1144,40 +1150,43 @@
     }
 
     /**
-     * Fortnite / Rocket League style client-side physics + smooth error-bleed reconciliation!
-     * Runs EVERY remote robot's REAL 240Hz MaqueenPhysics unimpeded at 60 FPS, while smoothly
-     * bleeding off any tiny drift computed on fresh packet arrival — ZERO stepping, ZERO tugging!
+     * Step every remote player's Shadow MaqueenPhysics at 240Hz / 60 FPS locally!
+     * Driven directly by their cloned Shadow MicrobitRuntime + LAN radio inputs — ZERO rollbacks!
      */
-    stepInterpolation(dt, trackSurface = null, obstacles = null) {
+    stepInterpolation(dt, trackSurface = null, obstacles = null, allRobotsForSensors = null) {
       if (!this.inArena || this.remoteRobots.size === 0) return;
 
       for (const r of this.remoteRobots.values()) {
         const p = r.physics;
         if (!p) continue;
 
-        // 1. Run REAL local 240Hz physics (motors, tires, wheels, gravity, ramps, inertia) at 60 FPS!
         if (typeof p.step === 'function') {
-          p.step(dt, trackSurface, obstacles);
+          const isRunning = !!(r.runtime && r.runtime.running);
+          if (isRunning) {
+            p.step(dt, trackSurface, obstacles);
+          } else {
+            p.stepPassive(dt, trackSurface, obstacles);
+          }
+          if (trackSurface) {
+            p.updateSensors(trackSurface, obstacles, allRobotsForSensors);
+          }
         }
 
-        // 2. Smoothly bleed off drift error computed when the latest packet arrived (never tugs backward!)
-        const bleed = p.colliding ? (1 - Math.exp(-4.0 * dt)) : (1 - Math.exp(-10.0 * dt));
-        const rem = 1 - bleed;
-
-        if (r.errX) { p.x += r.errX * bleed; r.errX *= rem; if (Math.abs(r.errX) < 1e-4) r.errX = 0; }
-        if (r.errY) { p.y = Math.max(0, (p.y || 0) + r.errY * bleed); r.errY *= rem; if (Math.abs(r.errY) < 1e-4) r.errY = 0; }
-        if (r.errZ) { p.z += r.errZ * bleed; r.errZ *= rem; if (Math.abs(r.errZ) < 1e-4) r.errZ = 0; }
-        if (r.errTheta) { p.theta += r.errTheta * bleed; r.errTheta *= rem; if (Math.abs(r.errTheta) < 1e-4) r.errTheta = 0; }
-        if (r.errPitch) { p.pitch = (p.pitch || 0) + r.errPitch * bleed; r.errPitch *= rem; if (Math.abs(r.errPitch) < 1e-4) r.errPitch = 0; }
-        if (r.errRoll) { p.roll = (p.roll || 0) + r.errRoll * bleed; r.errRoll *= rem; if (Math.abs(r.errRoll) < 1e-4) r.errRoll = 0; }
+        // Ultra-gentle drift bleed ONLY when >10cm divergence was detected (never snaps/rolls back!)
+        if (r.errX || r.errZ || r.errTheta) {
+          const bleed = 1 - Math.exp(-2.5 * dt);
+          const rem = 1 - bleed;
+          p.x += r.errX * bleed; r.errX *= rem; if (Math.abs(r.errX) < 1e-4) r.errX = 0;
+          p.z += r.errZ * bleed; r.errZ *= rem; if (Math.abs(r.errZ) < 1e-4) r.errZ = 0;
+          p.theta += r.errTheta * bleed; r.errTheta *= rem; if (Math.abs(r.errTheta) < 1e-4) r.errTheta = 0;
+        }
       }
     }
 
     _removePeerRobots(peerId) {
       for (const [key, r] of this.remoteRobots.entries()) {
         if (r.peerId === peerId) {
-          this.remoteRobots.delete(key);
-          if (this.onRemoteRobotRemoved) this.onRemoteRobotRemoved(key);
+          this._destroyRemoteEntry(key);
         }
       }
     }

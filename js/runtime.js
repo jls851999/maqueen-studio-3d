@@ -121,26 +121,31 @@
       for (const board of this.boards) {
         if (board === sender) continue;
         if (!board.running) continue;
+        // Local senders only drive local boards (remote players' Shadow robots are driven by their own LAN radio!)
+        if (!sender.isShadow && board.isShadow) continue;
+        if (sender.isShadow && (!board.isShadow || board.shadowPeerId !== sender.shadowPeerId)) continue;
         if (board.radioGroup === sender.radioGroup) {
           entry.deliveredTo.push(board.name);
           board._receiveRadioPacket(packet, sender.radioPower);
         }
       }
 
-      if (this.onExternalBroadcast) {
+      if (!sender.isShadow && this.onExternalBroadcast) {
         this.onExternalBroadcast(sender, packet);
       }
 
-      this.packetLog.push(entry);
-      if (this.packetLog.length > this.maxLog) this.packetLog.shift();
-      if (this.onPacketCallback) this.onPacketCallback(entry);
+      if (!sender.isShadow) {
+        this.packetLog.push(entry);
+        if (this.packetLog.length > this.maxLog) this.packetLog.shift();
+        if (this.onPacketCallback) this.onPacketCallback(entry);
+      }
     }
 
-    injectExternalPacket(fromName, group, power, packet) {
+    injectExternalPacket(fromName, group, power, packet, fromPeerId = null) {
       const entry = {
         time: new Date().toLocaleTimeString('fr-FR', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) +
           '.' + String(Date.now() % 1000).padStart(3, '0'),
-        fromId: 'remote',
+        fromId: fromPeerId || 'remote',
         fromName: `🌐 ${fromName || 'Distant'}`,
         group,
         power: power || 7,
@@ -152,7 +157,13 @@
 
       for (const board of this.boards) {
         if (!board.running) continue;
-        if (board.radioGroup === group) {
+        if (board.radioGroup !== group) continue;
+        // Deliver to the remote peer's Shadow micro:bit(s) (isolated per peer so Group 1 vs Group 1 never clashes!)
+        if (board.isShadow) {
+          if (fromPeerId && board.shadowPeerId !== fromPeerId) continue;
+          entry.deliveredTo.push(board.name);
+          board._receiveRadioPacket(packet, power || 7);
+        } else if (!fromPeerId) {
           entry.deliveredTo.push(board.name);
           board._receiveRadioPacket(packet, power || 7);
         }

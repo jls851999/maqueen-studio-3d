@@ -223,11 +223,16 @@
         this.scheduleAutosave();
       };
 
-      // 6. Automatic Local Network (LAN) & Multi-Tab Arena
+      // 6. Automatic Local Network (LAN) Shadow-Micro:bit Arena
       if (global.MultiplayerArena) {
         this.multiplayer = new global.MultiplayerArena({
+          radioBus: this.radioBus,
+          getLocalShadowSnapshot: () => ({
+            boards: this.boards.filter(b => !!b.physics),
+            running: this.simRunning
+          }),
           onRemoteRadio: (msg) => {
-            this.radioBus.injectExternalPacket(msg.fromName, msg.group, msg.power, msg.packet);
+            this.radioBus.injectExternalPacket(msg.fromName, msg.group, msg.power, msg.packet, msg.peerId);
           },
           onRemoteRobotRemoved: (remoteKey) => {
             if (this.scene3D) this.scene3D.removeRobot(remoteKey);
@@ -239,12 +244,6 @@
               this.trackSurface.loadPresetTrack(trackId, this.scene3D.lineWidthMm);
               this.resetRobotsPosition();
               this.toast(`Piste LAN synchronisée : ${trackId}`, 'info');
-            }
-          },
-          onRemoteHit: (hit) => {
-            const target = this.boards.find(b => b.physics && b.id === hit.targetBoardId) || this.getPrimaryRobotBoard();
-            if (target && target.physics) {
-              target.physics.applyExternalImpulse(hit.ix, hit.iy, hit.iz, hit.dPitch, hit.dRoll, hit.dx || 0, hit.dz || 0);
             }
           },
           onStatusChange: (st) => this._updateMultiplayerUI(st)
@@ -579,6 +578,9 @@
         }
         this._restartBoardRuntime(b);
       }
+      if (this.multiplayer && this.multiplayer.inArena) {
+        this.multiplayer.broadcastShadowSync(this.boards.filter(b => !!b.physics), true, 'start');
+      }
       this._updateSimStatusUI();
     }
 
@@ -616,6 +618,9 @@
           b.physics.omega = 0;
         }
       }
+      if (this.multiplayer && this.multiplayer.inArena) {
+        this.multiplayer.broadcastShadowSync(this.boards.filter(b => !!b.physics), false, 'stop');
+      }
       this._updateSimStatusUI();
     }
 
@@ -632,6 +637,9 @@
         robotIdx++;
       }
       this.scene3D.clearTrail();
+      if (this.multiplayer && this.multiplayer.inArena) {
+        this.multiplayer.broadcastShadowSync(this.boards.filter(b => !!b.physics), this.simRunning, 'reset');
+      }
     }
 
     _updateSimStatusUI() {
@@ -689,8 +697,9 @@
       if (ws) ws.classList.add('is-lan-mode');
       if (bar) bar.style.display = 'flex';
       this.resetRobotsPosition();
+      this.multiplayer.broadcastShadowSync(this.boards.filter(b => !!b.physics), this.simRunning, 'sync');
       setTimeout(() => this.scene3D && this.scene3D.resize(), 40);
-      this.toast('Mode Réseau Local activé ! Chacun programme son micro:bit de son côté.', 'success');
+      this.toast('Mode Réseau Local activé ! Micro:bit miroir synchronisé.', 'success');
     }
 
     leaveLanArena() {
@@ -1744,12 +1753,15 @@
       const gpBoard = this.getGamepadBoard();
       this.gamepadUI.update(gpBoard ? gpBoard.runtime.state : null);
 
-      // 2. Step Physics for all robot boards (local AND remote client-side 240Hz physics!)
-      if (this.multiplayer) this.multiplayer.stepInterpolation(dt, this.trackSurface, this.trackSurface.obstacles);
+      // 2. Step Physics for all robot boards (local AND remote Shadow micro:bit robots at 240Hz!)
       const localRobotBoards = this.boards.filter(b => !!b.physics);
       const localPhysicsList = localRobotBoards.map(b => b.physics);
       const remotePhysicsList = this.multiplayer ? this.multiplayer.getRemotePhysicsList() : [];
       const allRobotsForSensors = localPhysicsList.concat(remotePhysicsList);
+
+      if (this.multiplayer) {
+        this.multiplayer.stepInterpolation(dt, this.trackSurface, this.trackSurface.obstacles, allRobotsForSensors);
+      }
 
       const inLanArena = !!(this.multiplayer && this.multiplayer.inArena);
       for (const b of localRobotBoards) {
@@ -1761,12 +1773,10 @@
         }
       }
 
-      // 2b. Resolve rigid-body Robot <-> Robot collisions (even if one player hasn't clicked Run!)
-      if (!this.simPaused && (this.simRunning || inLanArena) && (localPhysicsList.length > 1 || remotePhysicsList.length > 0)) {
-        const lanHits = global.MaqueenPhysics.resolveRobotCollisions(localPhysicsList, remotePhysicsList);
-        if (this.multiplayer && lanHits && lanHits.length) {
-          for (const hit of lanHits) this.multiplayer.sendCombatHit(hit);
-        }
+      // 2b. Unified first-class rigid-body collisions across ALL local + Shadow LAN robots!
+      // Both PCs run the exact same Shadow code + physics -> identical pushing, ZERO rollbacks!
+      if (!this.simPaused && allRobotsForSensors.length > 1) {
+        global.MaqueenPhysics.resolveRobotCollisions(allRobotsForSensors, []);
       }
 
       // 2c. Update sensors (including HC-SR04 ultrasonic detection of opponent robots!)
