@@ -669,6 +669,7 @@ select:focus, input:focus {
 
 .te-section {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   padding-right: 8px;
