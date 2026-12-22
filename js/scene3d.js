@@ -771,10 +771,10 @@
             geo.rotateY(-Math.PI / 2);
             geo.computeVertexNormals();
           } else if (obs.type === 'bridge') {
-            // 3D Arch Bridge: entry ramp -> flat elevated deck -> exit ramp (matching physics.js!)
+            // 3D Arch Bridge: gentle entry ramp -> flat elevated deck -> exit ramp (matching physics.js!)
             const w = obs.w || 0.24;
-            const hz = (obs.d || 0.62) * 0.5;
-            const deckHalf = hz * 0.45;
+            const hz = (obs.d || 0.68) * 0.5;
+            const deckHalf = hz * 0.36;
             const h = obs.h || 0.055;
             const deckThick = Math.min(0.014, h * 0.35);
             const shape = new THREE.Shape();

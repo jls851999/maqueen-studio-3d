@@ -179,12 +179,12 @@
      * Step passive rigid-body physics (motors OFF, real gravity + tire/gearbox friction + collisions)
      * so a stopped/non-running robot can still be pushed smoothly by another robot!
      */
-    stepPassive(frameDt, trackSampler, obstacles) {
+    stepPassive(frameDt, trackSampler, obstacles, otherRobots = null) {
       this.cmdLeft = 0;
       this.cmdRight = 0;
       this.brakeLeft = true;
       this.brakeRight = true;
-      this.step(frameDt, trackSampler, obstacles);
+      this.step(frameDt, trackSampler, obstacles, otherRobots);
     }
 
     /**
@@ -194,8 +194,9 @@
     sampleSurfaceHeight(x, z, obstacles, currentY = null) {
       let bestH = 0;
       let bestNx = 0, bestNy = 1, bestNz = 0;
+      let onStructure = false;
       if (!obstacles || !obstacles.length) {
-        return { height: 0, nx: 0, ny: 1, nz: 0 };
+        return { height: 0, nx: 0, ny: 1, nz: 0, onStructure: false };
       }
       const refY = currentY !== null ? currentY : (this.y || 0);
 
@@ -225,8 +226,8 @@
           surfH = baseY + h;
           lny = 1; lnz = 0;
         } else if (obs.type === 'bridge') {
-          // 3D Bridge: entry ramp (-hz..-hz*0.45), flat deck (-hz*0.45..+hz*0.45), exit ramp (+hz*0.45..+hz)
-          const deckHalf = hz * 0.45;
+          // 3D Bridge: gentle entry ramp (-hz..-hz*0.36), flat deck (-hz*0.36..+hz*0.36), exit ramp (+hz*0.36..+hz)
+          const deckHalf = hz * 0.36;
           const rampLen = hz - deckHalf;
           if (Math.abs(clampedZ) <= deckHalf) {
             surfH = baseY + h;
@@ -262,8 +263,9 @@
         }
 
         // Only stand on surfaces reachable from our current height (allows driving UNDERNEATH floating platforms!)
-        if (surfH > bestH && surfH <= refY + 0.032) {
+        if (surfH > bestH && surfH <= refY + 0.036) {
           bestH = surfH;
+          onStructure = true;
           const cosW = Math.cos(rot);
           const sinW = Math.sin(rot);
           bestNx = lnx * cosW - lnz * sinW;
@@ -271,7 +273,7 @@
           bestNz = lnx * sinW + lnz * cosW;
         }
       }
-      return { height: bestH, nx: bestNx, ny: bestNy, nz: bestNz };
+      return { height: bestH, nx: bestNx, ny: bestNy, nz: bestNz, onStructure };
     }
 
     /**
@@ -382,10 +384,16 @@
           bestHit = { x: origin.x + dx * wallDist, z: origin.z + dz * wallDist };
         }
 
-        // Check 3D obstacles
+        // Check 3D obstacles (skip drivable floor ramps/bridges/prisms and obstacles above/below beam height)
+        const sensorY = (this.y || 0) + 0.036;
         if (obstacles && obstacles.length) {
           for (let j = 0; j < obstacles.length; j++) {
-            const d = this.raycastObstacle(origin.x, origin.z, dx, dz, obstacles[j]);
+            const obs = obstacles[j];
+            if (obs.type === 'ramp' || obs.type === 'prism' || obs.type === 'bridge') continue;
+            const obsBaseY = obs.y || 0;
+            const obsTopY = obsBaseY + (obs.h || 0.10);
+            if (obsBaseY > sensorY + 0.018 || obsTopY < sensorY - 0.024) continue;
+            const d = this.raycastObstacle(origin.x, origin.z, dx, dz, obs);
             if (d !== null && d < bestDist) {
               bestDist = d;
               bestHit = { x: origin.x + dx * d, z: origin.z + dz * d };
@@ -393,13 +401,15 @@
           }
         }
 
-        // Check other robots in the arena (sumo / robot combat detection!)
+        // Check other robots in the arena (local + LAN sumo / combat ultrasonic detection!)
         if (otherRobots && otherRobots.length) {
           for (let j = 0; j < otherRobots.length; j++) {
             const rob = otherRobots[j];
             if (!rob || rob === this) continue;
+            // Only detect robots at roughly the same elevation
+            if (Math.abs((rob.y || 0) - (this.y || 0)) > 0.075) continue;
             const d = this.raycastObstacle(origin.x, origin.z, dx, dz, {
-              type: 'cylinder', x: rob.x, z: rob.z, radius: 0.044
+              type: 'cylinder', x: rob.x, z: rob.z, radius: 0.048
             });
             if (d !== null && d < bestDist) {
               bestDist = d;
@@ -413,7 +423,7 @@
         this.ultrasonicCm = 500;
         this.ultrasonicHitPoint = null;
       } else {
-        // HC-SR04 physical min distance ~2 cm + realistic small ultrasonic noise
+        // HC-SR04 physical min distance ~2 cm
         const cm = Math.max(2, Math.round(bestDist * 100));
         this.ultrasonicCm = cm;
         this.ultrasonicHitPoint = bestHit;
@@ -447,8 +457,11 @@
         const c = fx * fx + fz * fz - r * r;
         const disc = b * b - 4 * c;
         if (disc < 0) return null;
-        const t = (-b - Math.sqrt(disc)) * 0.5;
-        return t > 0.005 ? t : null;
+        const sqrtD = Math.sqrt(disc);
+        const t1 = (-b - sqrtD) * 0.5;
+        const t2 = (-b + sqrtD) * 0.5;
+        if (t2 <= 0.002) return null;
+        return Math.max(0.02, t1);
       }
       // Oriented bounding box in XZ
       const rot = obs.rot || 0;
@@ -487,7 +500,7 @@
       }
 
       if (tmax >= Math.max(0.005, tmin)) {
-        return tmin > 0.005 ? tmin : null;
+        return tmin > 0.005 ? tmin : 0.02;
       }
       return null;
     }
@@ -495,7 +508,7 @@
     /**
      * Advance simulation by real frame dt using fixed 240Hz substeps.
      */
-    step(frameDt, trackSampler, obstacles) {
+    step(frameDt, trackSampler, obstacles, otherRobots = null) {
       const clampedDt = Math.min(frameDt, 0.05); // Prevent spiral of death on tab switch
       this.accumulator += clampedDt;
 
@@ -506,7 +519,7 @@
         steps++;
       }
 
-      this.updateSensors(trackSampler, obstacles);
+      this.updateSensors(trackSampler, obstacles, otherRobots);
     }
 
     stepFixed(dt, obstacles) {
@@ -579,17 +592,21 @@
       const slipL = vWheelL - vGroundL;
       const slipR = vWheelR - vGroundR;
 
-      // Stribeck static -> kinetic friction drop: wheelspin/skid loses ~32% traction!
-      const stribeck = (absSlip) => 0.68 + 0.32 * Math.exp(-Math.pow(absSlip / 0.055, 1.6));
-      const muL = p.grip * stribeck(Math.abs(slipL));
-      const muR = p.grip * stribeck(Math.abs(slipR));
+      // Stribeck static -> kinetic friction drop (high-grip textured surface on 3D bridges/ramps/platforms!)
+      const onStruct = !!this.onStructure;
+      const stribeck = (absSlip) => onStruct
+        ? (0.90 + 0.10 * Math.exp(-Math.pow(absSlip / 0.08, 1.6)))
+        : (0.68 + 0.32 * Math.exp(-Math.pow(absSlip / 0.055, 1.6)));
+      const effectiveGrip = onStruct ? Math.max(1.05, p.grip * 1.95) : p.grip;
+      const muL = effectiveGrip * stribeck(Math.abs(slipL));
+      const muR = effectiveGrip * stribeck(Math.abs(slipR));
 
       // Motor stall torque limit (N20 at 4.5V)
       const maxMotorForce = 1.65 * (this.effectiveVoltage / 4.5);
       const fCapL = Math.min(muL * normalL, maxMotorForce);
       const fCapR = Math.min(muR * normalR, maxMotorForce);
 
-      const slipGain = 7.4; // N / (m/s) — realistic thin-rubber tire compliance
+      const slipGain = onStruct ? 10.5 : 7.4; // Firm grip on textured bridge/ramp surface
       const fL = Math.max(-fCapL, Math.min(fCapL, slipL * slipGain));
       const fR = Math.max(-fCapR, Math.min(fCapR, slipR * slipGain));
 
@@ -607,7 +624,7 @@
       const latEllipseScale = Math.sqrt(Math.max(0.16, 1 - avgUtil * avgUtil));
       const latStribeck = stribeck(Math.abs(vLeft) * 1.4);
 
-      const maxLatForce = p.grip * p.lateralGripRatio * (normalL + normalR) * latEllipseScale * latStribeck;
+      const maxLatForce = effectiveGrip * p.lateralGripRatio * (normalL + normalR) * latEllipseScale * latStribeck;
       // Cornering stiffness (soft enough to let realistic lateral drift develop at high speed)
       const rawFLat = -vLeft * 20.0 * p.mass;
       const fLeft = Math.max(-maxLatForce, Math.min(maxLatForce, rawFLat));
@@ -621,11 +638,13 @@
       const surfaceYawNoise = floorRipple * 0.0012 * Math.min(1.5, speedAbs / 0.14);
       const surfaceLatNoise = Math.sin(this.x * 29.0 - this.z * 53.0) * 0.015 * Math.min(1.4, speedAbs / 0.16);
 
-      // 6b. 3D Terrain surface & gravity coupling (ramps, prisms, airborne, flipped)
+      // 6b. 3D Terrain surface & gravity coupling (ramps, prisms, bridges, airborne, flipped)
       const tractionScale = this.grounded ? (this.flipped ? 0.08 : 1.0) : 0.0;
       const gn = this.groundNormal;
-      const slopeAccelWorldX = this.grounded ? g * gn.x : 0;
-      const slopeAccelWorldZ = this.grounded ? g * gn.z : 0;
+      // 1:150 geared N20 drive wheels hold slopes well on textured bridges/ramps without sliding down like ice
+      const slopeGScale = onStruct ? 0.42 : 1.0;
+      const slopeAccelWorldX = this.grounded ? g * gn.x * slopeGScale : 0;
+      const slopeAccelWorldZ = this.grounded ? g * gn.z * slopeGScale : 0;
       const slopeAccelFwd = slopeAccelWorldX * s + slopeAccelWorldZ * c;
       const slopeAccelLeft = slopeAccelWorldX * c - slopeAccelWorldZ * s;
 
@@ -731,9 +750,10 @@
       this.x += this.vx * dt;
       this.z += this.vz * dt;
 
-      // 7c. Real Vertical Gravity & Ramp/Prism Jumping
+      // 7c. Real Vertical Gravity & Ramp/Prism/Bridge Climbing
       const surf = this.sampleSurfaceHeight(this.x, this.z, obstacles);
       this.groundNormal = { x: surf.nx, y: surf.ny, z: surf.nz };
+      this.onStructure = !!surf.onStructure;
 
       // When riding up a ramp, impart vertical velocity matching the climb so going fast over the crest launches!
       if (this.grounded && surf.height > prevSurfH + 1e-5) {

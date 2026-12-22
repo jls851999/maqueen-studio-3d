@@ -322,6 +322,7 @@
       this.onStatusChange = callbacks.onStatusChange || null;
       this.onRemoteRobotRemoved = callbacks.onRemoteRobotRemoved || null;
       this.onRemoteTrackChange = callbacks.onRemoteTrackChange || null;
+      this.onRemoteScene = callbacks.onRemoteScene || null;
       this.onRemoteObstacles = callbacks.onRemoteObstacles || null;
       this.onRemoteFloor = callbacks.onRemoteFloor || null;
       this.onRemoteHit = callbacks.onRemoteHit || null;
@@ -491,11 +492,13 @@
         this._mqtt.subscribe(this._topicSig());
       }
       this._sendPresence();
+      const sceneSnap = this.getLocalSceneSnapshot ? this.getLocalSceneSnapshot() : null;
       this._sendArena({
         type: 'arena-join',
         peerId: this.peerId,
         name: this.playerName,
-        color: this.playerColor
+        color: this.playerColor,
+        sceneTs: sceneSnap ? (sceneSnap.sceneTs || 0) : 0
       });
       // Give MQTT broker 350ms to register /sig subscription before initiating direct WebRTC P2P
       setTimeout(() => {
@@ -1010,6 +1013,22 @@
     }
 
     /**
+     * Broadcast the ENTIRE map atomically (track preset + custom floor drawings + all 3D obstacles)
+     * so switching tracks or joining LAN always keeps both PCs on the exact same map!
+     */
+    broadcastScene(scene) {
+      if (!this.inArena || !scene) return;
+      this._sendArena({
+        type: 'scene',
+        peerId: this.peerId,
+        trackId: scene.trackId || 'official',
+        obstacles: Array.isArray(scene.obstacles) ? scene.obstacles : [],
+        floorDataUrl: scene.customFloorDataUrl || null,
+        sceneTs: scene.sceneTs || Date.now()
+      }, false);
+    }
+
+    /**
      * Compute a deterministic non-overlapping spawn slot index (0, 1, 2...)
      * among all peers currently in the LAN Arena.
      */
@@ -1087,19 +1106,13 @@
           const snap = this.getLocalShadowSnapshot();
           if (snap) this.broadcastShadowSync(snap.boards, snap.running, 'sync');
         }
-        // Arena Host also syncs current 3D scene (track, obstacles, custom floor) to the newcomer!
-        if (this.isArenaHost() && this.getLocalSceneSnapshot) {
+        // Sync the full map (track preset + drawings + obstacles) if our scene is newer or we are Arena Host!
+        if (this.getLocalSceneSnapshot) {
           const scene = this.getLocalSceneSnapshot();
-          if (scene) {
-            if (scene.trackId && scene.trackId !== 'custom') {
-              this.broadcastTrackPreset(scene.trackId);
-            }
-            if (scene.customFloorDataUrl) {
-              this.broadcastFloor(scene.customFloorDataUrl);
-            }
-            if (Array.isArray(scene.obstacles) && scene.obstacles.length > 0) {
-              this.broadcastObstacles(scene.obstacles, true);
-            }
+          const remoteTs = msg.sceneTs || 0;
+          const localTs = scene ? (scene.sceneTs || 0) : 0;
+          if (scene && (localTs > remoteTs || (localTs === remoteTs && this.isArenaHost()))) {
+            this.broadcastScene(scene);
           }
         }
         this._notifyStatus();
@@ -1112,6 +1125,11 @@
         this._closeRtcPeer(msg.peerId);
         this._removePeerRobots(msg.peerId);
         this._notifyStatus();
+        return;
+      }
+
+      if (msg.type === 'scene' && this.onRemoteScene) {
+        this.onRemoteScene(msg);
         return;
       }
 
@@ -1376,9 +1394,9 @@
         if (typeof p.step === 'function') {
           const isRunning = !!(r.runtime && r.runtime.running);
           if (isRunning) {
-            p.step(dt, trackSurface, obstacles);
+            p.step(dt, trackSurface, obstacles, allRobotsForSensors);
           } else {
-            p.stepPassive(dt, trackSurface, obstacles);
+            p.stepPassive(dt, trackSurface, obstacles, allRobotsForSensors);
           }
           if (trackSurface) {
             p.updateSensors(trackSurface, obstacles, allRobotsForSensors);

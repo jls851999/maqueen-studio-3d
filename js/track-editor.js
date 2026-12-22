@@ -23,10 +23,26 @@
       this.dirty = true;
       this.obstacles = [];
       this.spawnPose = { x: 0, z: 0.48, theta: Math.PI / 2 };
-      this.currentTrackId = 'official';
+      this.currentTrackId = null;
+      this.floorModified = false;
+      this.savedTracks = {};
       this.onChangeCallback = null;
 
-      this.loadPresetTrack('official');
+      this.loadPresetTrack('official', 18, { skipSaveCurrent: true });
+    }
+
+    saveCurrentTrackSnapshot() {
+      if (!this.currentTrackId) return;
+      const hasObs = Array.isArray(this.obstacles) && this.obstacles.length > 0;
+      if (!this.floorModified && !hasObs) {
+        delete this.savedTracks[this.currentTrackId];
+        return;
+      }
+      this.savedTracks[this.currentTrackId] = {
+        obstacles: JSON.parse(JSON.stringify(this.obstacles || [])),
+        hasCustomFloor: !!this.floorModified,
+        imageDataUrl: this.floorModified ? this.canvas.toDataURL('image/png') : null
+      };
     }
 
     worldToPx(wx, wz) {
@@ -127,6 +143,7 @@
       ctx.lineTo(p2.px, p2.py);
       ctx.stroke();
       ctx.restore();
+      this.floorModified = true;
       this.refreshImageData();
     }
 
@@ -144,11 +161,16 @@
       ctx.quadraticCurveTo(b.px, b.py, c.px, c.py);
       ctx.stroke();
       ctx.restore();
+      this.floorModified = true;
       this.refreshImageData();
     }
 
-    loadPresetTrack(trackId, lineWidthMm = 18) {
+    loadPresetTrack(trackId, lineWidthMm = 18, options = {}) {
+      if (this.currentTrackId && !options.skipSaveCurrent) {
+        this.saveCurrentTrackSnapshot();
+      }
       this.currentTrackId = trackId;
+      this.floorModified = false;
       this.clearFloor();
       this.obstacles = [];
 
@@ -297,7 +319,24 @@
 
       // Add subtle start marker chevrons beside the track (white-safe light blue)
       this.drawStartMarker(this.spawnPose.x, this.spawnPose.z, this.spawnPose.theta);
+
+      // Restore any saved drawings & 3D obstacles the user previously made on this track!
+      const saved = (!options.forceReset && this.savedTracks) ? this.savedTracks[trackId] : null;
+      if (saved) {
+        if (Array.isArray(saved.obstacles)) {
+          this.obstacles = JSON.parse(JSON.stringify(saved.obstacles));
+        }
+        if (saved.hasCustomFloor && saved.imageDataUrl) {
+          this.floorModified = true;
+          this.refreshImageData();
+          this.applyRemoteFloor(saved.imageDataUrl).then(() => {
+            if (options.onRestored) options.onRestored();
+          });
+          return;
+        }
+      }
       this.refreshImageData();
+      if (options.onRestored) options.onRestored();
     }
 
     drawStartMarker(x, z, theta) {
@@ -324,6 +363,7 @@
       const w = img.width * scale;
       const h = img.height * scale;
       ctx.drawImage(img, (this.size - w) * 0.5, (this.size - h) * 0.5, w, h);
+      this.floorModified = true;
       this.refreshImageData();
     }
 
@@ -341,7 +381,7 @@
       } else if (type === 'prism') {
         obs = { id, type: 'prism', x, y: 0, z, w: 0.24, d: 0.38, h: 0.042, rot: 0, color: '#8b5cf6' };
       } else if (type === 'bridge') {
-        obs = { id, type: 'bridge', x, y: 0, z, w: 0.24, d: 0.62, h: 0.055, rot: 0, color: '#10b981' };
+        obs = { id, type: 'bridge', x, y: 0, z, w: 0.24, d: 0.68, h: 0.055, rot: 0, color: '#10b981' };
       } else if (type === 'platform') {
         obs = { id, type: 'platform', x, y: 0.050, z, w: 0.32, d: 0.32, h: 0.014, rot: 0, color: '#3b82f6' };
       } else {

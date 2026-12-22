@@ -104,7 +104,7 @@
       this._autosaveTimer = null;
       this._restoring = false;
       this._applyingRemoteScene = false;
-      this._customFloorModified = false;
+      this._sceneUpdatedAt = 0;
 
       // FPS tracker
       this._fpsFrames = 0;
@@ -133,6 +133,55 @@
         }
       }
       this.loadPreset('line_follower', false);
+    }
+
+    _getLocalSceneSnapshot() {
+      return {
+        trackId: this.trackSurface.currentTrackId || 'official',
+        obstacles: this.trackSurface.obstacles || [],
+        customFloorDataUrl: this.trackSurface.floorModified ? this.trackSurface.exportFloorForLan() : null,
+        sceneTs: this._sceneUpdatedAt || 0
+      };
+    }
+
+    _applyRemoteScene(msg) {
+      if (!msg) return;
+      this._applyingRemoteScene = true;
+      try {
+        const trackId = msg.trackId || 'official';
+        const trackChanged = this.trackSurface.currentTrackId !== trackId;
+        const sel = document.getElementById('quick-track-select');
+        if (sel && Array.from(sel.options).some(o => o.value === trackId)) {
+          sel.value = trackId;
+        }
+        // Save our previous local track drawings before switching, then load remote track preset cleanly
+        if (trackChanged) {
+          this.trackSurface.loadPresetTrack(trackId, this.scene3D.lineWidthMm, { forceReset: true });
+        } else if (!msg.floorDataUrl && this.trackSurface.floorModified) {
+          this.trackSurface.loadPresetTrack(trackId, this.scene3D.lineWidthMm, { forceReset: true, skipSaveCurrent: true });
+        }
+        this.trackSurface.obstacles = Array.isArray(msg.obstacles) ? msg.obstacles : [];
+        if (this.scene3D) this.scene3D.syncObstacles();
+        this._refreshSelectedObstacleInspector();
+        this._sceneUpdatedAt = Math.max(this._sceneUpdatedAt || 0, msg.sceneTs || Date.now());
+
+        if (msg.floorDataUrl) {
+          this.trackSurface.floorModified = true;
+          this.trackSurface.applyRemoteFloor(msg.floorDataUrl).finally(() => {
+            this._applyingRemoteScene = false;
+          });
+        } else {
+          this.trackSurface.floorModified = false;
+          this._applyingRemoteScene = false;
+        }
+        if (trackChanged) {
+          this.resetRobotsPosition();
+          this.toast(`Carte LAN synchronisée : ${trackId}`, 'info');
+        }
+      } catch (err) {
+        this._applyingRemoteScene = false;
+        console.warn('Remote scene apply error:', err);
+      }
     }
 
     _initComponents() {
@@ -225,12 +274,15 @@
       this.trackSurface.onChangeCallback = (kind) => {
         if (this.scene3D) this.scene3D.syncObstacles();
         this.scheduleAutosave();
-        if (!this._applyingRemoteScene && !this._restoring && this.multiplayer && this.multiplayer.inArena) {
-          if (kind === 'obstacles') {
-            this.multiplayer.broadcastObstacles(this.trackSurface.obstacles, true);
-          } else if (kind === 'floor') {
-            this._customFloorModified = true;
-            this.multiplayer.broadcastFloor(this.trackSurface.exportFloorForLan());
+        if (!this._applyingRemoteScene && !this._restoring && (kind === 'obstacles' || kind === 'floor')) {
+          this._sceneUpdatedAt = Date.now();
+          if (kind === 'floor') this.trackSurface.floorModified = true;
+          if (this.multiplayer && this.multiplayer.inArena) {
+            if (kind === 'obstacles') {
+              this.multiplayer.broadcastObstacles(this.trackSurface.obstacles, true);
+            } else if (kind === 'floor') {
+              this.multiplayer.broadcastFloor(this.trackSurface.exportFloorForLan());
+            }
           }
         }
       };
@@ -243,32 +295,16 @@
             boards: this.boards.filter(b => !!b.physics),
             running: this.simRunning
           }),
-          getLocalSceneSnapshot: () => ({
-            trackId: this.trackSurface.currentTrackId,
-            obstacles: this.trackSurface.obstacles,
-            customFloorDataUrl: this._customFloorModified ? this.trackSurface.exportFloorForLan() : null
-          }),
+          getLocalSceneSnapshot: () => this._getLocalSceneSnapshot(),
           onRemoteRadio: (msg) => {
             this.radioBus.injectExternalPacket(msg.fromName, msg.group, msg.power, msg.packet, msg.peerId);
           },
           onRemoteRobotRemoved: (remoteKey) => {
             if (this.scene3D) this.scene3D.removeRobot(remoteKey);
           },
+          onRemoteScene: (msg) => this._applyRemoteScene(msg),
           onRemoteTrackChange: (trackId) => {
-            const sel = document.getElementById('quick-track-select');
-            if (sel && sel.value !== trackId) {
-              this._applyingRemoteScene = true;
-              this._customFloorModified = false;
-              try {
-                sel.value = trackId;
-                this.trackSurface.loadPresetTrack(trackId, this.scene3D.lineWidthMm);
-                this.resetRobotsPosition();
-                this._refreshSelectedObstacleInspector();
-                this.toast(`Piste LAN synchronisée : ${trackId}`, 'info');
-              } finally {
-                this._applyingRemoteScene = false;
-              }
-            }
+            this._applyRemoteScene({ trackId, obstacles: [], floorDataUrl: null });
           },
           onRemoteObstacles: (obstacles) => {
             this._applyingRemoteScene = true;
@@ -276,13 +312,15 @@
               this.trackSurface.obstacles = Array.isArray(obstacles) ? obstacles : [];
               if (this.scene3D) this.scene3D.syncObstacles();
               this._refreshSelectedObstacleInspector();
+              this._sceneUpdatedAt = Date.now();
             } finally {
               this._applyingRemoteScene = false;
             }
           },
           onRemoteFloor: (imageDataUrl) => {
             this._applyingRemoteScene = true;
-            this._customFloorModified = true;
+            this.trackSurface.floorModified = true;
+            this._sceneUpdatedAt = Date.now();
             this.trackSurface.applyRemoteFloor(imageDataUrl).finally(() => {
               this._applyingRemoteScene = false;
             });
@@ -877,7 +915,9 @@
           lang: b.lang || 'ts'
         })),
         track: {
-          currentTrackId: this.trackSurface.currentTrackId || 'custom',
+          currentTrackId: this.trackSurface.currentTrackId || 'official',
+          floorModified: !!this.trackSurface.floorModified,
+          savedTracks: this.trackSurface.savedTracks || {},
           spawnPose: this.trackSurface.spawnPose,
           obstacles: this.trackSurface.obstacles || [],
           imageDataUrl: this.trackSurface.canvas.toDataURL('image/png')
@@ -909,8 +949,11 @@
       try {
         this.stopSimulation();
 
-        // 1. Restore track surface (custom imageDataUrl or preset trackId)
+        // 1. Restore track surface (per-track saved drawings + current track)
         if (proj.track) {
+          this.trackSurface.savedTracks = (proj.track.savedTracks && typeof proj.track.savedTracks === 'object')
+            ? proj.track.savedTracks
+            : {};
           if (proj.track.imageDataUrl) {
             await this.trackSurface.importJSON(JSON.stringify({
               version: 1,
@@ -919,8 +962,10 @@
               obstacles: proj.track.obstacles || [],
               imageDataUrl: proj.track.imageDataUrl
             }));
+            this.trackSurface.currentTrackId = proj.track.currentTrackId || 'official';
+            this.trackSurface.floorModified = !!proj.track.floorModified;
           } else if (proj.track.currentTrackId && proj.track.currentTrackId !== 'custom') {
-            this.trackSurface.loadPresetTrack(proj.track.currentTrackId);
+            this.trackSurface.loadPresetTrack(proj.track.currentTrackId, 18, { skipSaveCurrent: true });
           }
           if (proj.track.currentTrackId) {
             const sel = document.getElementById('quick-track-select');
@@ -1373,16 +1418,20 @@
         });
       });
 
-      // Quick preset track selector
+      // Quick preset track selector (preserves per-track drawings & syncs ENTIRE map over LAN!)
       document.getElementById('quick-track-select').addEventListener('change', (e) => {
-        this._customFloorModified = false;
-        this.trackSurface.loadPresetTrack(e.target.value, this.scene3D.lineWidthMm);
+        this._sceneUpdatedAt = Date.now();
         this.scene3D.selectObstacle(null);
-        this.resetRobotsPosition();
-        if (this.multiplayer && this.multiplayer.inArena) {
-          this.multiplayer.broadcastTrackPreset(e.target.value);
-          this.multiplayer.broadcastObstacles(this.trackSurface.obstacles, true);
-        }
+        this.trackSurface.loadPresetTrack(e.target.value, this.scene3D.lineWidthMm, {
+          onRestored: () => {
+            if (this.scene3D) this.scene3D.syncObstacles();
+            this.resetRobotsPosition();
+            this.scheduleAutosave();
+            if (this.multiplayer && this.multiplayer.inArena) {
+              this.multiplayer.broadcastScene(this._getLocalSceneSnapshot());
+            }
+          }
+        });
       });
 
       // Visual overlays
@@ -1456,14 +1505,14 @@
       });
 
       document.getElementById('te-clear-floor').addEventListener('click', () => {
-        this._customFloorModified = true;
+        this._sceneUpdatedAt = Date.now();
+        this.trackSurface.floorModified = true;
         this.trackSurface.clearFloor();
         this.trackSurface.obstacles = [];
         this.scene3D.selectObstacle(null);
         this.trackSurface.refreshImageData();
         if (this.multiplayer && this.multiplayer.inArena) {
-          this.multiplayer.broadcastFloor(this.trackSurface.exportFloorForLan());
-          this.multiplayer.broadcastObstacles([], true);
+          this.multiplayer.broadcastScene(this._getLocalSceneSnapshot());
         }
       });
 
@@ -1474,10 +1523,11 @@
         if (!f) return;
         const img = new Image();
         img.onload = () => {
-          this._customFloorModified = true;
+          this._sceneUpdatedAt = Date.now();
+          this.trackSurface.floorModified = true;
           this.trackSurface.importImage(img);
           if (this.multiplayer && this.multiplayer.inArena) {
-            this.multiplayer.broadcastFloor(this.trackSurface.exportFloorForLan());
+            this.multiplayer.broadcastScene(this._getLocalSceneSnapshot());
           }
           this.toast('Image piste importée comme texture physique IR !', 'info');
         };
@@ -1497,12 +1547,12 @@
         if (!f) return;
         try {
           await this.trackSurface.importJSON(await f.text());
-          this._customFloorModified = true;
+          this._sceneUpdatedAt = Date.now();
+          this.trackSurface.floorModified = true;
           this.scene3D.selectObstacle(null);
           this.resetRobotsPosition();
           if (this.multiplayer && this.multiplayer.inArena) {
-            this.multiplayer.broadcastFloor(this.trackSurface.exportFloorForLan());
-            this.multiplayer.broadcastObstacles(this.trackSurface.obstacles, true);
+            this.multiplayer.broadcastScene(this._getLocalSceneSnapshot());
           }
           this.toast('Piste JSON chargée avec succès', 'info');
         } catch (err) {
@@ -2009,10 +2059,10 @@
       const inLanArena = !!(this.multiplayer && this.multiplayer.inArena);
       for (const b of localRobotBoards) {
         if (this.simRunning && !this.simPaused) {
-          b.physics.step(dt, this.trackSurface, this.trackSurface.obstacles);
+          b.physics.step(dt, this.trackSurface, this.trackSurface.obstacles, allRobotsForSensors);
         } else if (inLanArena || Math.hypot(b.physics.vx, b.physics.vz) > 0.002 || (b.physics.y || 0) > 0.002 || Math.abs(b.physics.pitch || 0) > 0.02 || Math.abs(b.physics.roll || 0) > 0.02) {
           // Even when stopped / not running, robot still obeys gravity, friction, and can be pushed!
-          b.physics.stepPassive(dt, this.trackSurface, this.trackSurface.obstacles);
+          b.physics.stepPassive(dt, this.trackSurface, this.trackSurface.obstacles, allRobotsForSensors);
         }
       }
 
