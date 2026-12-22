@@ -150,18 +150,41 @@
 
     /**
      * Apply a real-time combat push / climb-over impulse (e.g. from a LAN opponent pushing us).
+     * Capped to realistic Maqueen pushing speed (~0.24 m/s max) so robots are NEVER catapulted!
      */
     applyExternalImpulse(ix, iy, iz, dPitchVel, dRollVel, dx = 0, dz = 0) {
       const lim = this.params.arenaHalfSize - 0.044;
-      if (dx) this.x = Math.max(-lim, Math.min(lim, this.x + dx));
-      if (dz) this.z = Math.max(-lim, Math.min(lim, this.z + dz));
+      if (dx) this.x = Math.max(-lim, Math.min(lim, this.x + Math.max(-0.012, Math.min(0.012, dx))));
+      if (dz) this.z = Math.max(-lim, Math.min(lim, this.z + Math.max(-0.012, Math.min(0.012, dz))));
       this.vx += ix || 0;
       this.vz += iz || 0;
-      this.vy += iy || 0;
-      if (iy > 0.05) this.grounded = false;
+      // Cap horizontal pushed speed to realistic Maqueen speed (cannot launch like a projectile!)
+      const hSpeed = Math.hypot(this.vx, this.vz);
+      const maxPushSpeed = 0.24;
+      if (hSpeed > maxPushSpeed) {
+        const s = maxPushSpeed / hSpeed;
+        this.vx *= s;
+        this.vz *= s;
+      }
+      if (iy > 0.05) {
+        this.vy = Math.min(0.65, this.vy + iy);
+        this.grounded = false;
+      }
       this.pitchVel += dPitchVel || 0;
       this.rollVel += dRollVel || 0;
       this.colliding = true;
+    }
+
+    /**
+     * Step passive rigid-body physics (motors OFF, real gravity + tire/gearbox friction + collisions)
+     * so a stopped/non-running robot can still be pushed smoothly by another robot!
+     */
+    stepPassive(frameDt, trackSampler, obstacles) {
+      this.cmdLeft = 0;
+      this.cmdRight = 0;
+      this.brakeLeft = true;
+      this.brakeRight = true;
+      this.step(frameDt, trackSampler, obstacles);
     }
 
     /**
@@ -862,7 +885,7 @@
       const R = 0.044;
       const minDist = R * 2;
       const minDistSq = minDist * minDist;
-      const restitution = 0.22;
+      const restitution = 0.04; // Real ABS plastic chassis (nearly inelastic, no rubber-ball bounce!)
       const lanHits = [];
 
       const driveForceAlong = (rob, nx, nz) => {
@@ -897,7 +920,7 @@
           const nz = dz / dist;
           const pen = minDist - dist;
 
-          // Check if either robot is doing a wheelie / ramp climb ON TOP of the other!
+          // Check if either robot is doing a deliberate wheelie / ramp climb ON TOP of the other!
           const aVelIntoB = a.vx * nx + a.vz * nz;
           const bVelIntoA = -(b.vx * nx + b.vz * nz);
           const aClimbingB = isNoseLifted(a, b.y) && (aVelIntoB > 0.05 || driveForceAlong(a, nx, nz) > 0.25);
@@ -908,38 +931,33 @@
             const under = aClimbingB ? b : a;
             const cnx = aClimbingB ? nx : -nx;
             const cnz = aClimbingB ? nz : -nz;
-            // Climber rides up onto the other robot's chassis and can tip/flip over!
             const rideHeight = (under.y || 0) + Math.min(0.036, 0.012 + pen * 0.85);
             if (climber.y < rideHeight) {
               climber.y = rideHeight;
-              climber.vy = Math.max(climber.vy, 0.18);
+              climber.vy = Math.max(climber.vy, 0.14);
               climber.grounded = false;
             }
             const s = Math.sin(climber.theta || 0);
             const c = Math.cos(climber.theta || 0);
-            const offCenter = cnx * c - cnz * s; // lateral offset triggers realistic side-flip!
-            climber.pitchVel -= 4.8 * Math.min(1, pen / 0.02 + 0.3);
-            climber.rollVel += (offCenter >= 0 ? 1 : -1) * (5.2 + Math.abs(offCenter) * 7.5);
-            // Gently shove the bottom robot too
-            under.x += cnx * pen * 0.25;
-            under.z += cnz * pen * 0.25;
-            under.vx += cnx * 0.05;
-            under.vz += cnz * 0.05;
+            const offCenter = cnx * c - cnz * s;
+            climber.pitchVel -= 4.2 * Math.min(1, pen / 0.02 + 0.3);
+            climber.rollVel += (offCenter >= 0 ? 1 : -1) * (4.5 + Math.abs(offCenter) * 6.5);
+            under.x += cnx * pen * 0.2;
+            under.z += cnz * pen * 0.2;
             a.colliding = true;
             b.colliding = true;
             continue;
           }
 
-          // Standard flat sumo collision: SOLID PUSHING (zero random flipping!)
+          // Standard flat ABS-to-ABS collision: REALISTIC WEIGHTED PUSHING (no catapulting!)
           const invMA = 1 / Math.max(0.05, a.params.mass);
           const invMB = 1 / Math.max(0.05, b.params.mass);
           const invSum = invMA + invMB;
 
-          // Weight separation toward whoever is actively pushing harder!
           const pushA = Math.max(0, driveForceAlong(a, nx, nz));
           const pushB = Math.max(0, driveForceAlong(b, -nx, -nz));
-          const pushDiff = pushA - pushB; // >0 means A is pushing B
-          const shareB = Math.max(0.25, Math.min(0.82, (invMB / invSum) + pushDiff * 0.28));
+          const pushDiff = pushA - pushB;
+          const shareB = Math.max(0.30, Math.min(0.75, (invMB / invSum) + pushDiff * 0.22));
           const shareA = 1 - shareB;
 
           a.x -= nx * pen * shareA;
@@ -947,6 +965,7 @@
           b.x += nx * pen * shareB;
           b.z += nz * pen * shareB;
 
+          // Inelastic momentum exchange along contact normal
           const rvx = b.vx - a.vx;
           const rvz = b.vz - a.vz;
           const vn = rvx * nx + rvz * nz;
@@ -961,20 +980,41 @@
             const tx = -nz;
             const tz = nx;
             const vt = rvx * tx + rvz * tz;
-            const spinKick = Math.max(-3.0, Math.min(3.0, vt * 8.0));
+            const spinKick = Math.max(-2.2, Math.min(2.2, vt * 5.0));
             a.omega -= spinKick * (invMA / invSum);
             b.omega += spinKick * (invMB / invSum);
           }
 
-          // Sustained sumo shoving: pushing robot transfers steady velocity to pushed robot!
+          // Realistic steady sumo pushing: pusher slows down (2x mass + friction) and matches pushed speed
           if (pushA > 0.12 && pushA > pushB) {
-            const shove = (pushA - pushB) * 0.16;
-            b.vx += nx * shove;
-            b.vz += nz * shove;
+            const targetPushV = Math.min(0.16, (pushA - pushB) * 0.15);
+            const curBv = b.vx * nx + b.vz * nz;
+            if (curBv < targetPushV) {
+              const dv = (targetPushV - curBv) * 0.35;
+              b.vx += nx * dv;
+              b.vz += nz * dv;
+            }
+            // Pusher feels the heavy weight of the other 128g robot!
+            const curAv = a.vx * nx + a.vz * nz;
+            if (curAv > targetPushV) {
+              const slow = (curAv - targetPushV) * 0.45;
+              a.vx -= nx * slow;
+              a.vz -= nz * slow;
+            }
           } else if (pushB > 0.12 && pushB > pushA) {
-            const shove = (pushB - pushA) * 0.16;
-            a.vx -= nx * shove;
-            a.vz -= nz * shove;
+            const targetPushV = Math.min(0.16, (pushB - pushA) * 0.15);
+            const curAv = -(a.vx * nx + a.vz * nz);
+            if (curAv < targetPushV) {
+              const dv = (targetPushV - curAv) * 0.35;
+              a.vx -= nx * dv;
+              a.vz -= nz * dv;
+            }
+            const curBv = -(b.vx * nx + b.vz * nz);
+            if (curBv > targetPushV) {
+              const slow = (curBv - targetPushV) * 0.45;
+              b.vx += nx * slow;
+              b.vz += nz * slow;
+            }
           }
 
           const limA = a.params.arenaHalfSize - R;
@@ -1017,14 +1057,14 @@
             const rideHeight = (r.y || 0) + Math.min(0.036, 0.012 + pen * 0.85);
             if (a.y < rideHeight) {
               a.y = rideHeight;
-              a.vy = Math.max(a.vy, 0.18);
+              a.vy = Math.max(a.vy, 0.14);
               a.grounded = false;
             }
             const s = Math.sin(a.theta || 0);
             const c = Math.cos(a.theta || 0);
             const offCenter = nx * c - nz * s;
-            a.pitchVel -= 4.8 * Math.min(1, pen / 0.02 + 0.3);
-            a.rollVel += (offCenter >= 0 ? 1 : -1) * (5.2 + Math.abs(offCenter) * 7.5);
+            a.pitchVel -= 4.2 * Math.min(1, pen / 0.02 + 0.3);
+            a.rollVel += (offCenter >= 0 ? 1 : -1) * (4.5 + Math.abs(offCenter) * 6.5);
             a.colliding = true;
             continue;
           }
@@ -1032,40 +1072,42 @@
           const invMR = 1 / Math.max(0.05, r.mass || 0.1275);
           const invSum = invMA + invMR;
 
-          // Push local robot back lightly while sending REAL sumo push displacement + velocity to remote PC!
-          const localBack = pushA > 0.15 ? 0.32 : 0.55;
+          // Realistic separation: pusher slows down naturally against the 128g opponent
+          const localBack = pushA > 0.12 ? 0.42 : 0.60;
           a.x -= nx * pen * localBack;
           a.z -= nz * pen * localBack;
 
           const rvx = (r.vx || 0) - a.vx;
           const rvz = (r.vz || 0) - a.vz;
           const vn = rvx * nx + rvz * nz;
-          let pushIx = 0, pushIz = 0;
           if (vn < 0) {
             const jImp = -(1 + restitution) * vn / invSum;
-            a.vx -= jImp * invMA * nx * 0.65;
-            a.vz -= jImp * invMA * nz * 0.65;
-            pushIx += jImp * invMR * nx;
-            pushIz += jImp * invMR * nz;
+            a.vx -= jImp * invMA * nx * 0.8;
+            a.vz -= jImp * invMA * nz * 0.8;
             const vt = rvx * (-nz) + rvz * nx;
-            a.omega -= Math.max(-3.0, Math.min(3.0, vt * 8.0)) * (invMA / invSum);
+            a.omega -= Math.max(-2.2, Math.min(2.2, vt * 5.0)) * (invMA / invSum);
           }
 
+          // Slow pusher to realistic pushing speed (~0.14 m/s) and send gentle realistic push to remote PC
           if (pushA > 0.10 || pen > 0.002) {
-            const shoveV = pushA * 0.18;
-            pushIx += nx * shoveV;
-            pushIz += nz * shoveV;
-            const pushDx = nx * pen * (pushA > 0.15 ? 0.72 : 0.45);
-            const pushDz = nz * pen * (pushA > 0.15 ? 0.72 : 0.45);
+            const targetPushV = Math.min(0.15, Math.max(0.04, pushA * 0.14));
+            const curAv = a.vx * nx + a.vz * nz;
+            if (curAv > targetPushV) {
+              const slow = (curAv - targetPushV) * 0.5;
+              a.vx -= nx * slow;
+              a.vz -= nz * slow;
+            }
+            const pushDx = nx * Math.min(0.008, pen * 0.55);
+            const pushDz = nz * Math.min(0.008, pen * 0.55);
             if (r._peerId) {
               lanHits.push({
                 targetPeerId: r._peerId,
                 targetBoardId: r._boardId,
                 dx: pushDx,
                 dz: pushDz,
-                ix: pushIx,
+                ix: nx * targetPushV * 0.45,
                 iy: 0,
-                iz: pushIz,
+                iz: nz * targetPushV * 0.45,
                 dPitch: 0,
                 dRoll: 0
               });

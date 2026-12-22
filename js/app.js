@@ -1751,14 +1751,18 @@
       const remotePhysicsList = this.multiplayer ? this.multiplayer.getRemotePhysicsList() : [];
       const allRobotsForSensors = localPhysicsList.concat(remotePhysicsList);
 
+      const inLanArena = !!(this.multiplayer && this.multiplayer.inArena);
       for (const b of localRobotBoards) {
         if (this.simRunning && !this.simPaused) {
           b.physics.step(dt, this.trackSurface, this.trackSurface.obstacles);
+        } else if (inLanArena || Math.hypot(b.physics.vx, b.physics.vz) > 0.002 || (b.physics.y || 0) > 0.002 || Math.abs(b.physics.pitch || 0) > 0.02 || Math.abs(b.physics.roll || 0) > 0.02) {
+          // Even when stopped / not running, robot still obeys gravity, friction, and can be pushed!
+          b.physics.stepPassive(dt, this.trackSurface, this.trackSurface.obstacles);
         }
       }
 
-      // 2b. Resolve rigid-body Robot <-> Robot collisions (local vs local + local vs remote multiplayer!)
-      if (this.simRunning && !this.simPaused && (localPhysicsList.length > 1 || remotePhysicsList.length > 0)) {
+      // 2b. Resolve rigid-body Robot <-> Robot collisions (even if one player hasn't clicked Run!)
+      if (!this.simPaused && (this.simRunning || inLanArena) && (localPhysicsList.length > 1 || remotePhysicsList.length > 0)) {
         const lanHits = global.MaqueenPhysics.resolveRobotCollisions(localPhysicsList, remotePhysicsList);
         if (this.multiplayer && lanHits && lanHits.length) {
           for (const hit of lanHits) this.multiplayer.sendCombatHit(hit);

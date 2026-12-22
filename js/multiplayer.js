@@ -985,6 +985,16 @@
           const existing = this.remoteRobots.get(key);
           const mbState = { leds: r.leds ? new Uint8Array(r.leds) : new Uint8Array(25) };
 
+          const snap = {
+            t: now,
+            x: r.x, y: r.y || 0, z: r.z,
+            theta: r.theta,
+            pitch: r.pitch || 0,
+            roll: r.roll || 0,
+            wheelAngleL: r.wheelAngleL || 0,
+            wheelAngleR: r.wheelAngleR || 0
+          };
+
           if (!existing) {
             const physLike = {
               _peerId: msg.peerId,
@@ -1007,26 +1017,22 @@
               name: r.name || 'Robot distant',
               accentColor: r.accentColor || 0xec4899,
               physics: physLike,
-              target: {
-                x: r.x, y: r.y || 0, z: r.z, theta: r.theta,
-                vx: r.vx || 0, vy: r.vy || 0, vz: r.vz || 0, omega: r.omega || 0,
-                pitch: r.pitch || 0, roll: r.roll || 0,
-                wheelAngleL: r.wheelAngleL || 0, wheelAngleR: r.wheelAngleR || 0,
-                rxTime: now
-              },
+              snapshots: [snap],
               mbState,
               lastSeen: now
             });
           } else {
             if (r.name) existing.name = r.name;
             if (r.accentColor !== undefined) existing.accentColor = r.accentColor;
-            existing.target = {
-              x: r.x, y: r.y || 0, z: r.z, theta: r.theta,
-              vx: r.vx || 0, vy: r.vy || 0, vz: r.vz || 0, omega: r.omega || 0,
-              pitch: r.pitch || 0, roll: r.roll || 0,
-              wheelAngleL: r.wheelAngleL || 0, wheelAngleR: r.wheelAngleR || 0,
-              rxTime: now
-            };
+            if (!existing.snapshots) existing.snapshots = [];
+            // Deduplicate identical timestamps (e.g. arrived via both BroadcastChannel & MQTT)
+            const lastSnap = existing.snapshots[existing.snapshots.length - 1];
+            if (!lastSnap || now - lastSnap.t >= 6) {
+              existing.snapshots.push(snap);
+              if (existing.snapshots.length > 10) existing.snapshots.shift();
+            } else {
+              existing.snapshots[existing.snapshots.length - 1] = snap;
+            }
             if (r.leds) existing.mbState = mbState;
             existing.lastSeen = now;
             const ep = existing.physics;
@@ -1073,52 +1079,71 @@
     }
 
     /**
-     * Butter-smooth 60 FPS velocity-tracked interpolation for remote robots.
-     * Advances smoothly every frame with gentle dead-reckoning (zero step-by-step jerking!).
+     * Pure smooth coordinate-grid sliding (buffered 2-point snapshot interpolation).
+     * NEVER teleports, NEVER overshoots — absorbs all Wi-Fi jitter for silky 60 FPS motion!
      */
     stepInterpolation(dt) {
       if (!this.inArena || this.remoteRobots.size === 0) return;
       const now = performance.now();
-      const alphaPos = 1 - Math.exp(-14 * dt);
-      const alphaAng = 1 - Math.exp(-14 * dt);
+      // 85ms jitter-absorbing playback buffer (invisible latency, completely eliminates Wi-Fi stutter!)
+      const renderTime = now - 85;
+      const glideAlpha = 1 - Math.exp(-18 * dt);
 
       const wrapAngle = (a) => {
         while (a > Math.PI) a -= Math.PI * 2;
         while (a < -Math.PI) a += Math.PI * 2;
         return a;
       };
+      const lerpAngle = (a, b, u) => a + wrapAngle(b - a) * u;
 
       for (const r of this.remoteRobots.values()) {
-        if (!r.target || !r.physics) continue;
+        const snaps = r.snapshots;
+        if (!snaps || !snaps.length || !r.physics) continue;
         const p = r.physics;
-        const t = r.target;
 
-        // Advance smoothly at remote velocity + blend gently toward authoritative target
-        const ageSec = Math.min(0.065, Math.max(0, (now - (t.rxTime || now)) * 0.001));
-        const predX = Math.max(-0.96, Math.min(0.96, t.x + (t.vx || 0) * ageSec));
-        const predZ = Math.max(-0.96, Math.min(0.96, t.z + (t.vz || 0) * ageSec));
-        const predY = Math.max(0, (t.y || 0) + (t.vy || 0) * ageSec - 0.5 * 9.81 * ageSec * ageSec);
-        const predTheta = t.theta + (t.omega || 0) * ageSec;
+        // Find the two coordinate snapshots bracketing renderTime
+        let gx, gy, gz, gTheta, gPitch, gRoll, gWL, gWR;
+        const last = snaps[snaps.length - 1];
 
-        const distSq = (predX - p.x) ** 2 + (predZ - p.z) ** 2;
-        if (distSq > 0.25) {
-          // Teleport / Reset Pos -> snap cleanly
-          p.x = predX;
-          p.y = predY;
-          p.z = predZ;
-          p.theta = predTheta;
-          p.pitch = t.pitch || 0;
-          p.roll = t.roll || 0;
+        if (snaps.length === 1 || renderTime >= last.t) {
+          gx = last.x; gy = last.y; gz = last.z;
+          gTheta = last.theta; gPitch = last.pitch; gRoll = last.roll;
+          gWL = last.wheelAngleL; gWR = last.wheelAngleR;
+        } else if (renderTime <= snaps[0].t) {
+          const s0 = snaps[0];
+          gx = s0.x; gy = s0.y; gz = s0.z;
+          gTheta = s0.theta; gPitch = s0.pitch; gRoll = s0.roll;
+          gWL = s0.wheelAngleL; gWR = s0.wheelAngleR;
         } else {
-          p.x += (predX - p.x) * alphaPos;
-          p.y += (predY - (p.y || 0)) * alphaPos;
-          p.z += (predZ - p.z) * alphaPos;
-          p.theta += wrapAngle(predTheta - p.theta) * alphaAng;
-          p.pitch += wrapAngle((t.pitch || 0) - (p.pitch || 0)) * alphaAng;
-          p.roll += wrapAngle((t.roll || 0) - (p.roll || 0)) * alphaAng;
-          p.wheelAngleL += ((t.wheelAngleL || 0) - (p.wheelAngleL || 0)) * alphaPos;
-          p.wheelAngleR += ((t.wheelAngleR || 0) - (p.wheelAngleR || 0)) * alphaPos;
+          let s0 = snaps[0], s1 = last;
+          for (let i = 0; i < snaps.length - 1; i++) {
+            if (snaps[i].t <= renderTime && snaps[i + 1].t >= renderTime) {
+              s0 = snaps[i];
+              s1 = snaps[i + 1];
+              break;
+            }
+          }
+          const span = Math.max(1, s1.t - s0.t);
+          const u = Math.max(0, Math.min(1, (renderTime - s0.t) / span));
+          gx = s0.x + (s1.x - s0.x) * u;
+          gy = s0.y + (s1.y - s0.y) * u;
+          gz = s0.z + (s1.z - s0.z) * u;
+          gTheta = lerpAngle(s0.theta, s1.theta, u);
+          gPitch = lerpAngle(s0.pitch, s1.pitch, u);
+          gRoll = lerpAngle(s0.roll, s1.roll, u);
+          gWL = s0.wheelAngleL + (s1.wheelAngleL - s0.wheelAngleL) * u;
+          gWR = s0.wheelAngleR + (s1.wheelAngleR - s0.wheelAngleR) * u;
         }
+
+        // Pure continuous glide — NEVER teleports!
+        p.x += (gx - p.x) * glideAlpha;
+        p.y += (gy - (p.y || 0)) * glideAlpha;
+        p.z += (gz - p.z) * glideAlpha;
+        p.theta += wrapAngle(gTheta - p.theta) * glideAlpha;
+        p.pitch += wrapAngle(gPitch - (p.pitch || 0)) * glideAlpha;
+        p.roll += wrapAngle(gRoll - (p.roll || 0)) * glideAlpha;
+        p.wheelAngleL += (gWL - (p.wheelAngleL || 0)) * glideAlpha;
+        p.wheelAngleR += (gWR - (p.wheelAngleR || 0)) * glideAlpha;
       }
     }
 
