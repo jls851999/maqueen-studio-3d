@@ -877,6 +877,9 @@
           y: Math.round((p.y || 0) * 10000) / 10000,
           z: Math.round(p.z * 10000) / 10000,
           theta: Math.round(p.theta * 1000) / 1000,
+          pi: Math.round((p.pitch || 0) * 100) / 100,
+          ro: Math.round((p.roll || 0) * 100) / 100,
+          fl: p.flipped ? 1 : 0,
           vx: Math.round(p.vx * 1000) / 1000,
           vz: Math.round(p.vz * 1000) / 1000,
           omega: Math.round((p.omega || 0) * 1000) / 1000,
@@ -893,21 +896,24 @@
     }
 
     /**
-     * Called by the Arena Host whenever robots are colliding/pushing (and 250ms after)
-     * so BOTH screens converge to the exact same post-collision positions & slide side!
+     * Called by the Arena Host whenever robots are colliding/pushing or flipped
+     * so BOTH screens converge to the exact same post-collision positions & upright/flipped state!
      */
     broadcastCollisionSync(localRobotBoards) {
       if (!this.isArenaHost() || this.remoteRobots.size === 0) return;
       const now = performance.now();
       let anyColliding = false;
+      let anyFlipped = false;
       for (const b of localRobotBoards) {
         if (b.physics && b.physics.colliding) anyColliding = true;
+        if (b.physics && b.physics.flipped) anyFlipped = true;
       }
       for (const r of this.remoteRobots.values()) {
         if (r.physics && r.physics.colliding) anyColliding = true;
+        if (r.physics && r.physics.flipped) anyFlipped = true;
       }
-      if (anyColliding) this._lastCollisionMs = now;
-      if (!this._lastCollisionMs || now - this._lastCollisionMs > 280) return;
+      if (anyColliding || anyFlipped) this._lastCollisionMs = now;
+      if (!this._lastCollisionMs || now - this._lastCollisionMs > 450) return;
       if (this._lastColSyncMs && now - this._lastColSyncMs < 75) return;
       this._lastColSyncMs = now;
 
@@ -919,8 +925,12 @@
           ownerPeerId: this.peerId,
           boardId: b.id,
           x: Math.round(p.x * 10000) / 10000,
+          y: Math.round((p.y || 0) * 10000) / 10000,
           z: Math.round(p.z * 10000) / 10000,
           theta: Math.round(p.theta * 1000) / 1000,
+          pi: Math.round((p.pitch || 0) * 100) / 100,
+          ro: Math.round((p.roll || 0) * 100) / 100,
+          fl: p.flipped ? 1 : 0,
           vx: Math.round(p.vx * 1000) / 1000,
           vz: Math.round(p.vz * 1000) / 1000,
           omega: Math.round((p.omega || 0) * 1000) / 1000
@@ -933,8 +943,12 @@
           ownerPeerId: r.peerId,
           boardId: r.boardId,
           x: Math.round(p.x * 10000) / 10000,
+          y: Math.round((p.y || 0) * 10000) / 10000,
           z: Math.round(p.z * 10000) / 10000,
           theta: Math.round(p.theta * 1000) / 1000,
+          pi: Math.round((p.pitch || 0) * 100) / 100,
+          ro: Math.round((p.roll || 0) * 100) / 100,
+          fl: p.flipped ? 1 : 0,
           vx: Math.round(p.vx * 1000) / 1000,
           vz: Math.round(p.vz * 1000) / 1000,
           omega: Math.round((p.omega || 0) * 1000) / 1000
@@ -1299,6 +1313,21 @@
           const dz = predZ - p.z;
           const dist = Math.hypot(dx, dz);
 
+          // Sync upright / flipped orientation so BOTH PCs always agree!
+          if (r.fl !== undefined) {
+            const wantFlip = !!r.fl;
+            if (p.flipped !== wantFlip) {
+              p.flipped = wantFlip;
+              p.pitch = r.pi || 0;
+              p.roll = r.ro || 0;
+              p.pitchVel = 0;
+              p.rollVel = 0;
+            } else if (r.pi !== undefined && r.ro !== undefined) {
+              p.pitch += wrapA(r.pi - (p.pitch || 0)) * 0.35;
+              p.roll += wrapA(r.ro - (p.roll || 0)) * 0.35;
+            }
+          }
+
           if (dist > 0.42) {
             // Major teleport (e.g. Reset Pos) -> relocate cleanly
             p.x = predX; p.y = r.y || 0; p.z = predZ;
@@ -1316,7 +1345,7 @@
         return;
       }
 
-      // Arena Host authoritative collision alignment: keeps BOTH robots identical on BOTH screens!
+      // Arena Host authoritative collision alignment: keeps BOTH robots & flip states identical on BOTH screens!
       if (msg.type === 'col' && Array.isArray(msg.states) && !this.isArenaHost()) {
         const wrapA = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
         const leadSec = via === 'local' ? 0.005 : (via === 'p2p' ? 0.015 : 0.045);
@@ -1327,9 +1356,12 @@
           const predTheta = s.theta + (s.omega || 0) * leadSec;
 
           if (s.ownerPeerId === this.peerId) {
-            // Gently align our own local robot on Guest PC so collision slide side matches Host!
+            // Align our own local robot on Guest PC (including upright/flipped state!) to match Host
             if (this._localColErr) {
-              this._localColErr.set(s.boardId, { x: predX, z: predZ, theta: predTheta, t: now });
+              this._localColErr.set(s.boardId, {
+                x: predX, y: s.y || 0, z: predZ, theta: predTheta,
+                pi: s.pi, ro: s.ro, fl: s.fl, t: now
+              });
             }
           } else {
             const key = `net_${s.ownerPeerId}_${s.boardId}`;
@@ -1338,6 +1370,11 @@
               entry.errX = predX - entry.physics.x;
               entry.errZ = predZ - entry.physics.z;
               entry.errTheta = wrapA(predTheta - entry.physics.theta);
+              if (s.fl !== undefined) {
+                entry.physics.flipped = !!s.fl;
+                if (s.pi !== undefined) entry.physics.pitch = s.pi;
+                if (s.ro !== undefined) entry.physics.roll = s.ro;
+              }
             }
           }
         }
@@ -1359,7 +1396,7 @@
     }
 
     /**
-     * Apply gentle Host collision alignment to Guest's local robots (keeps both screens locked!).
+     * Apply gentle Host collision & flip alignment to Guest's local robots (keeps both screens locked!).
      */
     applyHostLocalAlignment(dt, localRobotBoards) {
       if (!this.inArena || this.isArenaHost() || !this._localColErr || this._localColErr.size === 0) return;
@@ -1369,7 +1406,7 @@
       for (const b of localRobotBoards) {
         const target = this._localColErr.get(b.id);
         if (!target || !b.physics) continue;
-        if (now - target.t > 260) {
+        if (now - target.t > 380) {
           this._localColErr.delete(b.id);
           continue;
         }
@@ -1377,6 +1414,19 @@
         p.x += (target.x - p.x) * k;
         p.z += (target.z - p.z) * k;
         p.theta += wrapA(target.theta - p.theta) * k;
+        if (target.fl !== undefined) {
+          const wantFlip = !!target.fl;
+          if (p.flipped !== wantFlip) {
+            p.flipped = wantFlip;
+            p.pitch = target.pi || 0;
+            p.roll = target.ro || 0;
+            p.pitchVel = 0;
+            p.rollVel = 0;
+          } else if (target.pi !== undefined && target.ro !== undefined) {
+            p.pitch += wrapA(target.pi - (p.pitch || 0)) * k;
+            p.roll += wrapA(target.ro - (p.roll || 0)) * k;
+          }
+        }
       }
     }
 

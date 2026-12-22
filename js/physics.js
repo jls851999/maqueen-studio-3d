@@ -195,8 +195,9 @@
       let bestH = 0;
       let bestNx = 0, bestNy = 1, bestNz = 0;
       let onStructure = false;
+      let bestObs = null;
       if (!obstacles || !obstacles.length) {
-        return { height: 0, nx: 0, ny: 1, nz: 0, onStructure: false };
+        return { height: 0, nx: 0, ny: 1, nz: 0, onStructure: false, obstacle: null };
       }
       const refY = currentY !== null ? currentY : (this.y || 0);
 
@@ -268,13 +269,14 @@
         if (surfH > bestH && surfH <= refY + 0.048) {
           bestH = surfH;
           onStructure = true;
+          bestObs = obs;
           // Exact Three.js rotation.y = rot local -> world normal transform
           bestNx = lnx * cosR + lnz * sinR;
           bestNy = lny;
           bestNz = -lnx * sinR + lnz * cosR;
         }
       }
-      return { height: bestH, nx: bestNx, ny: bestNy, nz: bestNz, onStructure };
+      return { height: bestH, nx: bestNx, ny: bestNy, nz: bestNz, onStructure, obstacle: bestObs };
     }
 
     /**
@@ -346,24 +348,31 @@
     }
 
     updateSensors(trackSampler, obstacles, otherRobots = null) {
-      // 1. Line-tracking IR sensors (5-point kernel across 3.5mm spot for realistic edge transition)
+      // 1. Line-tracking IR sensors (5-point kernel across 3.5mm spot; reads obstacle's OWN drawn surface when on a bridge/platform!)
       if (trackSampler) {
         const pos = this.getIRSensorWorldPositions();
         const r = this.params.irSpotRadius;
+        const activeObs = this.currentStructure || null;
+        const samplePoint = (wx, wz) => {
+          if (activeObs && typeof trackSampler.sampleObstacleLuminance === 'function') {
+            const obsLum = trackSampler.sampleObstacleLuminance(activeObs, wx, wz);
+            if (obsLum !== null) return obsLum;
+          }
+          return trackSampler.sampleLuminance(wx, wz);
+        };
         const sampleSpot = (wx, wz) => {
-          const l0 = trackSampler.sampleLuminance(wx, wz);
-          const l1 = trackSampler.sampleLuminance(wx + r, wz);
-          const l2 = trackSampler.sampleLuminance(wx - r, wz);
-          const l3 = trackSampler.sampleLuminance(wx, wz + r);
-          const l4 = trackSampler.sampleLuminance(wx, wz - r);
+          const l0 = samplePoint(wx, wz);
+          const l1 = samplePoint(wx + r, wz);
+          const l2 = samplePoint(wx - r, wz);
+          const l3 = samplePoint(wx, wz + r);
+          const l4 = samplePoint(wx, wz - r);
           return (l0 * 2 + l1 + l2 + l3 + l4) / 6;
         };
         this.irLeftLum = sampleSpot(pos.left.x, pos.left.z);
         this.irRightLum = sampleSpot(pos.right.x, pos.right.z);
-        // Official Maqueen V4 polarity: 0 = black line, 1 = white background
-        // Apply slight Schmitt-trigger hysteresis (0.42 / 0.50) like comparator LM393
-        this.irLeft = this.irLeft === 0 ? (this.irLeftLum > 0.50 ? 1 : 0) : (this.irLeftLum < 0.42 ? 0 : 1);
-        this.irRight = this.irRight === 0 ? (this.irRightLum > 0.50 ? 1 : 0) : (this.irRightLum < 0.42 ? 0 : 1);
+        // Official Maqueen V4 polarity: 0 = black line, 1 = white/grey background
+        this.irLeft = this.irLeft === 0 ? (this.irLeftLum > 0.44 ? 1 : 0) : (this.irLeftLum < 0.34 ? 0 : 1);
+        this.irRight = this.irRight === 0 ? (this.irRightLum > 0.44 ? 1 : 0) : (this.irRightLum < 0.34 ? 0 : 1);
       }
 
       // 2. Ultrasonic HC-SR04 multi-ray cone cast (opening ±15 deg, range 2..400 cm)
@@ -640,7 +649,8 @@
       const surfaceLatNoise = Math.sin(this.x * 29.0 - this.z * 53.0) * 0.012 * Math.min(1.3, speedAbs / 0.16);
 
       // 6b. 3D Terrain surface & gravity coupling (ramps, prisms, bridges, airborne, flipped)
-      const tractionScale = this.grounded ? (this.flipped ? 0.08 : 1.0) : 0.0;
+      // When flipped upside-down, wheels spin in the air -> ZERO traction (cannot drive or steer!)
+      const tractionScale = (this.grounded && !this.flipped) ? 1.0 : 0.0;
       const gn = this.groundNormal;
       // 1:150 geared N20 drive wheels lock tightly onto rough bridges/ramps without sliding down
       const slopeGScale = onStruct ? 0.16 : 1.0;
@@ -665,8 +675,7 @@
       this.lastAFwd = aFwd;
       this.lastALat = aLatCentrip;
 
-      // 7b. Real Pitch / Roll Dynamics: Wheelies (micro:bit lifts up on fast accel/reverse!),
-      //     terrain slope tilt, airborne rotation, and full combat flipping!
+      // 7b. Real Pitch / Roll Dynamics: Wheelies, terrain slope tilt, airborne rotation, and flipping!
       const prevFlipped = this.flipped;
       if (Math.abs(this.roll) > 1.25 || Math.abs(this.pitch) > 1.25) {
         this.flipped = true;
@@ -682,17 +691,15 @@
       const slopeRoll = this.grounded ? Math.atan2(-nLeft, Math.max(0.1, gn.y)) : 0;
 
       if (this.flipped) {
-        // Settled upside-down or on side: gravity pulls toward nearest inverted rest (±PI)
+        // Upside-down on roof: settles flat at ±PI and CANNOT drive or rock itself upright!
         const targetFlipRoll = Math.abs(this.roll) >= Math.abs(this.pitch)
           ? (this.roll >= 0 ? Math.PI : -Math.PI)
           : 0;
         const targetFlipPitch = Math.abs(this.pitch) > Math.abs(this.roll)
           ? (this.pitch >= 0 ? Math.PI : -Math.PI)
           : 0;
-        // Rapid motor reversal rocks the flipped robot slightly
-        const rockTorque = ((this.cmdLeft + this.cmdRight) / 510) * 2.4;
-        this.pitchVel += ((targetFlipPitch - this.pitch) * 32 - this.pitchVel * 4.5 + rockTorque) * dt;
-        this.rollVel += ((targetFlipRoll - this.roll) * 32 - this.rollVel * 4.5) * dt;
+        this.pitchVel += ((targetFlipPitch - this.pitch) * 32 - this.pitchVel * 6.5) * dt;
+        this.rollVel += ((targetFlipRoll - this.roll) * 32 - this.rollVel * 6.5) * dt;
       } else if (this.grounded) {
         // Real Maqueen wheelie & nose-dive: normal start lifts gently (~10 deg);
         // aggressive reverse->forward slam pops a big wheelie (~20+ deg) that can climb onto another robot!
@@ -718,19 +725,28 @@
       if (this.roll > Math.PI) this.roll -= 2 * Math.PI;
       if (this.roll < -Math.PI) this.roll += 2 * Math.PI;
 
-      const newVFwd = vFwd + aFwd * dt;
-      const newVLeft = vLeft + aLeft * dt;
+      let finalVFwd = vFwd + aFwd * dt;
+      let finalVLeft = vLeft + aLeft * dt;
       this.omega += alphaYaw * dt;
 
-      // Clamp micro-jitter near zero when stopped on flat ground
-      const stoppedCmd = Math.abs(this.cmdLeft) < p.pwmDeadzone && Math.abs(this.cmdRight) < p.pwmDeadzone;
-      let finalVFwd = newVFwd;
-      let finalVLeft = newVLeft;
-      if (this.grounded && Math.abs(slopeAccelFwd) < 0.05 && stoppedCmd &&
-          Math.abs(finalVFwd) < 0.003 && Math.abs(finalVLeft) < 0.003 && Math.abs(this.omega) < 0.02) {
-        finalVFwd = 0;
-        finalVLeft = 0;
-        this.omega = 0;
+      if (this.flipped && this.grounded) {
+        // High roof-on-floor friction so flipped robot stops dead and cannot move on its own
+        const damp = Math.exp(-9.5 * dt);
+        finalVFwd *= damp;
+        finalVLeft *= damp;
+        this.omega *= damp;
+        if (Math.abs(finalVFwd) < 0.005) finalVFwd = 0;
+        if (Math.abs(finalVLeft) < 0.005) finalVLeft = 0;
+        if (Math.abs(this.omega) < 0.03) this.omega = 0;
+      } else {
+        // Clamp micro-jitter near zero when stopped on flat ground
+        const stoppedCmd = Math.abs(this.cmdLeft) < p.pwmDeadzone && Math.abs(this.cmdRight) < p.pwmDeadzone;
+        if (this.grounded && Math.abs(slopeAccelFwd) < 0.05 && stoppedCmd &&
+            Math.abs(finalVFwd) < 0.003 && Math.abs(finalVLeft) < 0.003 && Math.abs(this.omega) < 0.02) {
+          finalVFwd = 0;
+          finalVLeft = 0;
+          this.omega = 0;
+        }
       }
 
       this.vForward = finalVFwd;
@@ -755,6 +771,7 @@
       const surf = this.sampleSurfaceHeight(this.x, this.z, obstacles);
       this.groundNormal = { x: surf.nx, y: surf.ny, z: surf.nz };
       this.onStructure = !!surf.onStructure;
+      this.currentStructure = surf.obstacle || null;
 
       // When riding up a ramp, impart vertical velocity matching the climb so going fast over the crest launches!
       if (this.grounded && surf.height > prevSurfH + 1e-5) {
@@ -774,9 +791,10 @@
       if (this.y <= floorY + 0.0012) {
         if (!this.grounded && this.vy < -0.35) {
           // Real bouncy landing from jump / flip!
-          this.vy = -this.vy * 0.24;
+          this.lastLandImpact = Math.max(this.lastLandImpact || 0, Math.abs(this.vy));
+          this.vy = -this.vy * 0.22;
           this.y = floorY + 0.0015;
-          this.pitchVel += (Math.random() - 0.5) * 1.2;
+          this.pitchVel += (Math.random() - 0.5) * 0.8;
         } else {
           this.y = floorY;
           this.vy = 0;
@@ -787,7 +805,8 @@
       }
 
       if (prevFlipped !== this.flipped && this.flipped) {
-        this.vy = Math.max(this.vy, 0.22);
+        this.vy = Math.max(this.vy, 0.20);
+        this.justFlipped = true;
       }
 
       // Visual wheel rotation
@@ -813,16 +832,16 @@
       for (let i = 0; i < obstacles.length; i++) {
         const obs = obstacles[i];
 
-        // 3D Prisms, Bridges, and Platforms are drivable surfaces (over or underneath!)
-        if (obs.type === 'prism' || obs.type === 'bridge' || obs.type === 'platform') continue;
-
         // Skip solid obstacles floating clearly above the robot, or below a robot driving on an upper level
         const obsBaseY = obs.y || 0;
         const obsTopY = obsBaseY + (obs.h || 0.10);
-        if (obsBaseY > (this.y || 0) + 0.072 || (this.y || 0) > obsTopY - 0.008) continue;
+        if (obsBaseY > (this.y || 0) + 0.068 || (this.y || 0) > obsTopY - 0.008) continue;
 
-        // 3D Ramps are drivable from the slope side; only the steep back vertical wall blocks when low
-        if (obs.type === 'ramp') {
+        // Floating platforms are drivable on top and underneath (no side wall blocking when below/above)
+        if (obs.type === 'platform') continue;
+
+        // 3D Bridges, Prisms, and Ramps: climbable from their sloped ends, SOLID on their vertical sides!
+        if (obs.type === 'bridge' || obs.type === 'prism' || obs.type === 'ramp') {
           const rot = obs.rot || 0;
           const cosR = Math.cos(rot);
           const sinR = Math.sin(rot);
@@ -831,21 +850,63 @@
           const lx = relX * cosR - relZ * sinR;
           const lz = relX * sinR + relZ * cosR;
           const hx = (obs.w || 0.24) * 0.5;
-          const hz = (obs.d || 0.34) * 0.5;
-          const h = obs.h || 0.050;
-          if (Math.abs(lx) < hx + robotRadius * 0.6 && lz > hz - 0.01 && lz < hz + robotRadius && (this.y || 0) < obsBaseY + h - 0.018) {
-            const pen = (hz + robotRadius) - lz;
-            // Local +Z normal -> World (+sin(rot), +cos(rot))
-            const nx = sinR;
-            const nz = cosR;
-            this.x += nx * pen;
-            this.z += nz * pen;
-            const vn = this.vx * nx + this.vz * nz;
-            if (vn < 0) {
-              this.vx -= 1.2 * vn * nx;
-              this.vz -= 1.2 * vn * nz;
+          const hz = (obs.d || (obs.type === 'bridge' ? 0.68 : 0.36)) * 0.5;
+          const h = obs.h || 0.055;
+
+          // Compute exact ramp/bridge surface height at this local Z
+          const cz = Math.max(-hz, Math.min(hz, lz));
+          let surfAtZ = obsBaseY;
+          if (obs.type === 'bridge') {
+            const deckHalf = hz * 0.36;
+            const rampLen = hz - deckHalf;
+            if (Math.abs(cz) <= deckHalf) surfAtZ = obsBaseY + h;
+            else if (cz < -deckHalf) surfAtZ = obsBaseY + Math.max(0, (cz + hz) / rampLen) * h;
+            else surfAtZ = obsBaseY + Math.max(0, (hz - cz) / rampLen) * h;
+          } else if (obs.type === 'ramp') {
+            surfAtZ = obsBaseY + ((cz + hz) / (2 * hz)) * h;
+          } else {
+            surfAtZ = obsBaseY + Math.max(0, 1 - Math.abs(cz) / hz) * h;
+          }
+
+          // Block vertical sides when the structure surface at this Z is too high to step onto from the side!
+          // (Exception: for tall bridges, allow driving UNDERNEATH the central arch if clearance >= 6.8cm)
+          const archClearance = (obs.type === 'bridge' && Math.abs(lz) < hz * 0.34)
+            ? (obsBaseY + h - Math.min(0.014, h * 0.35))
+            : 0;
+          if (archClearance > (this.y || 0) + 0.068) continue;
+
+          if (surfAtZ > (this.y || 0) + 0.028) {
+            // Side wall check along local X
+            if (Math.abs(lz) < hz - 0.01 && Math.abs(lx) < hx + robotRadius && Math.abs(lx) > hx - 0.03) {
+              const signX = lx >= 0 ? 1 : -1;
+              const pen = (hx + robotRadius) - Math.abs(lx);
+              const nx = signX * cosR;
+              const nz = -signX * sinR;
+              this.x += nx * pen;
+              this.z += nz * pen;
+              const vn = this.vx * nx + this.vz * nz;
+              if (vn < 0) {
+                this.lastImpactSpeed = Math.max(this.lastImpactSpeed || 0, -vn);
+                this.vx -= 1.15 * vn * nx;
+                this.vz -= 1.15 * vn * nz;
+              }
+              this.colliding = true;
             }
-            this.colliding = true;
+            // Back vertical wall check for 1-way ramp (+Z end)
+            if (obs.type === 'ramp' && Math.abs(lx) < hx + robotRadius * 0.6 && lz > hz - 0.01 && lz < hz + robotRadius) {
+              const pen = (hz + robotRadius) - lz;
+              const nx = sinR;
+              const nz = cosR;
+              this.x += nx * pen;
+              this.z += nz * pen;
+              const vn = this.vx * nx + this.vz * nz;
+              if (vn < 0) {
+                this.lastImpactSpeed = Math.max(this.lastImpactSpeed || 0, -vn);
+                this.vx -= 1.15 * vn * nx;
+                this.vz -= 1.15 * vn * nz;
+              }
+              this.colliding = true;
+            }
           }
           continue;
         }
@@ -1080,7 +1141,7 @@
           b.x += nx * pen * shareB;
           b.z += nz * pen * shareB;
 
-          // Velocity of contact point on each body (v + omega x r; in Y-up: (+omega * r_z, -omega * r_x))
+          // Velocity of contact point on each body
           const vAx = a.vx + (a.omega || 0) * rAz;
           const vAz = a.vz - (a.omega || 0) * rAx;
           const vBx = b.vx + (b.omega || 0) * rBz;
@@ -1097,42 +1158,53 @@
 
           let jNormal = 0;
           if (vn < 0) {
+            const impactSpeed = -vn;
+            if (impactSpeed > 0.04) {
+              a.lastImpactSpeed = Math.max(a.lastImpactSpeed || 0, impactSpeed);
+              b.lastImpactSpeed = Math.max(b.lastImpactSpeed || 0, impactSpeed);
+            }
             jNormal = -(1 + restitution) * vn / denomN;
             a.vx -= jNormal * invMA * nx;
             a.vz -= jNormal * invMA * nz;
             b.vx += jNormal * invMB * nx;
             b.vz += jNormal * invMB * nz;
-            a.omega = Math.max(-9, Math.min(9, a.omega - rAxN * jNormal * invIA));
-            b.omega = Math.max(-9, Math.min(9, b.omega + rBxN * jNormal * invIB));
+            // Realistic damped off-center spin (no wild spinning bug!)
+            const dOmA = Math.max(-1.6, Math.min(1.6, -rAxN * jNormal * invIA * 0.22));
+            const dOmB = Math.max(-1.6, Math.min(1.6, +rBxN * jNormal * invIB * 0.22));
+            a.omega = Math.max(-4.5, Math.min(4.5, a.omega + dOmA));
+            b.omega = Math.max(-4.5, Math.min(4.5, b.omega + dOmB));
           }
 
-          // Rough Coulomb tangential friction (makes wheels & chassis HOOK and GRIP instead of sliding!)
-          const tx = -nz;
-          const tz = nx;
-          const vt = rvx * tx + rvz * tz;
-          const rAxT = rAz * tx - rAx * tz;
-          const rBxT = rBz * tx - rBx * tz;
-          const denomT = invSum + rAxT * rAxT * invIA + rBxT * rBxT * invIB;
-          const maxFric = Math.max(jNormal, 0.008) * (isWheelHook ? muContact * 1.35 : muContact);
-          const jTan = Math.max(-maxFric, Math.min(maxFric, -vt / denomT));
+          // Rough Coulomb tangential friction ONLY proportional to real contact pressure (no energy injection!)
+          if (jNormal > 1e-5) {
+            const tx = -nz;
+            const tz = nx;
+            const vt = rvx * tx + rvz * tz;
+            const rAxT = rAz * tx - rAx * tz;
+            const rBxT = rBz * tx - rBx * tz;
+            const denomT = invSum + rAxT * rAxT * invIA + rBxT * rBxT * invIB;
+            const maxFric = jNormal * (isWheelHook ? muContact * 1.25 : muContact);
+            const jTan = Math.max(-maxFric, Math.min(maxFric, -vt / denomT));
 
-          a.vx -= jTan * invMA * tx;
-          a.vz -= jTan * invMA * tz;
-          b.vx += jTan * invMB * tx;
-          b.vz += jTan * invMB * tz;
-          a.omega = Math.max(-9, Math.min(9, a.omega - rAxT * jTan * invIA));
-          b.omega = Math.max(-9, Math.min(9, b.omega + rBxT * jTan * invIB));
+            a.vx -= jTan * invMA * tx;
+            a.vz -= jTan * invMA * tz;
+            b.vx += jTan * invMB * tx;
+            b.vz += jTan * invMB * tz;
+            const dOmAT = Math.max(-1.2, Math.min(1.2, -rAxT * jTan * invIA * 0.16));
+            const dOmBT = Math.max(-1.2, Math.min(1.2, +rBxT * jTan * invIB * 0.16));
+            a.omega = Math.max(-4.5, Math.min(4.5, a.omega + dOmAT));
+            b.omega = Math.max(-4.5, Math.min(4.5, b.omega + dOmBT));
+          }
 
-          // Realistic sumo pushing with off-center turning & wheel-hook tipping
+          // Realistic sumo pushing with gentle off-center turning
           if (pushA > 0.10 && pushA > pushB) {
             const targetPushV = Math.min(0.18, (pushA - pushB) * 0.17);
             const curBv = b.vx * nx + b.vz * nz;
             if (curBv < targetPushV) {
-              const dv = (targetPushV - curBv) * 0.42;
+              const dv = (targetPushV - curBv) * 0.40;
               b.vx += nx * dv;
               b.vz += nz * dv;
-              // Off-center push rotates the pushed robot around its hooked wheel/corner!
-              b.omega = Math.max(-7, Math.min(7, b.omega + rBxN * dv * 14));
+              b.omega = Math.max(-3.8, Math.min(3.8, b.omega + rBxN * dv * 5.0));
             }
             const curAv = a.vx * nx + a.vz * nz;
             if (curAv > targetPushV) {
@@ -1144,10 +1216,10 @@
             const targetPushV = Math.min(0.18, (pushB - pushA) * 0.17);
             const curAv = -(a.vx * nx + a.vz * nz);
             if (curAv < targetPushV) {
-              const dv = (targetPushV - curAv) * 0.42;
+              const dv = (targetPushV - curAv) * 0.40;
               a.vx -= nx * dv;
               a.vz -= nz * dv;
-              a.omega = Math.max(-7, Math.min(7, a.omega - rAxN * dv * 14));
+              a.omega = Math.max(-3.8, Math.min(3.8, a.omega - rAxN * dv * 5.0));
             }
             const curBv = -(b.vx * nx + b.vz * nz);
             if (curBv > targetPushV) {

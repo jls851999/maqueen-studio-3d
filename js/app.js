@@ -2097,11 +2097,41 @@
         }
       }
 
-      // 3. Render 3D scene + update trail + telemetry
+      // 3. Render 3D scene + update trail + telemetry + realistic WebAudio SFX
       const primaryBoard = this.getPrimaryRobotBoard();
       const primaryPhysics = primaryBoard ? primaryBoard.physics : null;
       if (primaryPhysics && this.simRunning && !this.simPaused) {
         this.scene3D.pushTrailPoint(primaryPhysics.x, primaryPhysics.z, primaryPhysics.vForward * 100);
+      }
+
+      if (global.MicrobitAudio) {
+        let maxMotorNorm = 0;
+        let maxImpact = 0;
+        let maxLand = 0;
+        let anyFlip = false;
+        for (const r of allRobotsForSensors) {
+          if (!r) continue;
+          if (!r.flipped) {
+            const wNorm = (Math.abs(r.wheelOmegaL || 0) + Math.abs(r.wheelOmegaR || 0)) / 26;
+            if (wNorm > maxMotorNorm) maxMotorNorm = wNorm;
+          }
+          if (r.lastImpactSpeed > 0.04) {
+            if (r.lastImpactSpeed > maxImpact) maxImpact = r.lastImpactSpeed;
+            r.lastImpactSpeed = 0;
+          }
+          if (r.lastLandImpact > 0.35) {
+            if (r.lastLandImpact > maxLand) maxLand = r.lastLandImpact;
+            r.lastLandImpact = 0;
+          }
+          if (r.justFlipped) {
+            anyFlip = true;
+            r.justFlipped = false;
+          }
+        }
+        global.MicrobitAudio.updateMotorSound(this.simRunning && !this.simPaused ? maxMotorNorm : 0);
+        if (maxImpact > 0.04) global.MicrobitAudio.playCollision(Math.min(1, maxImpact / 0.25));
+        if (maxLand > 0.35) global.MicrobitAudio.playLand(maxLand);
+        if (anyFlip) global.MicrobitAudio.playFlip();
       }
 
       this.scene3D.render(primaryPhysics, robotRenderList);
@@ -2114,5 +2144,15 @@
 
   window.addEventListener('DOMContentLoaded', () => {
     global.maqueenApp = new MaqueenStudioApp();
+    // Unlock WebAudio on first user click/keydown so motor & collision SFX play seamlessly
+    const unlockAudio = () => {
+      if (global.MicrobitAudio && !global.MicrobitAudio.muted) {
+        global.MicrobitAudio.ensureContext();
+      }
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
+    };
+    window.addEventListener('pointerdown', unlockAudio);
+    window.addEventListener('keydown', unlockAudio);
   });
 })(window);

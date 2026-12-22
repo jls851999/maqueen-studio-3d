@@ -806,7 +806,7 @@
           mesh.castShadow = true;
           mesh.receiveShadow = true;
           mesh.userData = { type: 'obstacle', obstacleId: obs.id, obsType: obs.type, sig };
-          if (isDrivable && this.floorTexture) {
+          if (isDrivable) {
             const overlay = this._buildRoadOverlay(obs);
             if (overlay) {
               overlay.userData = { type: 'obstacle', obstacleId: obs.id, obsType: obs.type, isRoadOverlay: true };
@@ -823,25 +823,33 @@
           : elevY + (obs.h || 0.10) * 0.5;
         mesh.position.set(obs.x, baseY, obs.z);
         mesh.rotation.y = obs.rot || 0;
-        if (mesh.userData.roadOverlay) {
-          this._updateRoadOverlayUVs(mesh.userData.roadOverlay, obs);
+        // Refresh remote drawingDataUrl if obstacle was updated over LAN
+        if (obs.drawingDataUrl && (obs.type === 'ramp' || obs.type === 'prism' || obs.type === 'bridge' || obs.type === 'platform')) {
+          this.trackSurface.getObstacleCanvas(obs);
         }
       }
       this._updateSelectionHelper();
     }
 
     /**
-     * Build a top road-surface mesh textured with the live track floor canvas so users can
-     * draw black lines directly ON TOP of bridges, ramps, prisms, and elevated platforms!
+     * Build an independent top drawing surface on bridges, ramps, prisms, and platforms
+     * using each object's OWN CanvasTexture (so floor drawings stay on the floor!).
      */
     _buildRoadOverlay(obs) {
-      const w = Math.max(0.04, (obs.w || 0.24) - 0.016); // leave colorful bridge side rails visible
+      const fullW = obs.w || 0.24;
+      const w = Math.max(0.04, fullW - 0.016); // keep dark grey side edges visible
       const hx = w * 0.5;
       const eps = 0.0012;
       const positions = [];
+      const uvs = [];
+
+      const fullD = obs.d || (obs.type === 'bridge' ? 0.68 : 0.34);
+      const halfFullW = fullW * 0.5;
+      const halfFullD = fullD * 0.5;
+      const toU = (lx) => (lx + halfFullW) / fullW;
+      const toV = (lz) => 1 - (lz + halfFullD) / fullD;
 
       const addQuad = (z0, y0, z1, y1) => {
-        // Two triangles facing +Y
         positions.push(
           -hx, y0 + eps, z0,
           -hx, y1 + eps, z1,
@@ -850,40 +858,52 @@
           +hx, y1 + eps, z1,
           +hx, y0 + eps, z0
         );
+        uvs.push(
+          toU(-hx), toV(z0),
+          toU(-hx), toV(z1),
+          toU(+hx), toV(z1),
+          toU(-hx), toV(z0),
+          toU(+hx), toV(z1),
+          toU(+hx), toV(z0)
+        );
       };
 
       if (obs.type === 'bridge') {
-        const hz = (obs.d || 0.68) * 0.5;
+        const hz = fullD * 0.5;
         const deckHalf = hz * 0.36;
         const h = obs.h || 0.055;
         addQuad(-hz, 0, -deckHalf, h);
         addQuad(-deckHalf, h, +deckHalf, h);
         addQuad(+deckHalf, h, +hz, 0);
       } else if (obs.type === 'ramp') {
-        const hz = (obs.d || 0.34) * 0.5;
+        const hz = fullD * 0.5;
         const h = obs.h || 0.050;
         addQuad(-hz, 0, +hz, h);
       } else if (obs.type === 'prism') {
-        const hz = (obs.d || 0.38) * 0.5;
+        const hz = fullD * 0.5;
         const h = obs.h || 0.042;
         addQuad(-hz, 0, 0, h);
         addQuad(0, h, +hz, 0);
       } else if (obs.type === 'platform') {
-        const hz = (obs.d || 0.32) * 0.5;
+        const hz = fullD * 0.5;
         const halfH = (obs.h || 0.014) * 0.5;
         addQuad(-hz, halfH, +hz, halfH);
       } else {
         return null;
       }
 
+      const entry = this.trackSurface.getObstacleCanvas(obs);
+      const tex = new THREE.CanvasTexture(entry.canvas);
+      tex.encoding = THREE.sRGBEncoding;
+
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-      geo.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array((positions.length / 3) * 2), 2));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
       geo.computeVertexNormals();
 
       const mat = new THREE.MeshStandardMaterial({
-        map: this.floorTexture,
-        roughness: 0.90,
+        map: tex,
+        roughness: 0.92,
         metalness: 0.02,
         polygonOffset: true,
         polygonOffsetFactor: -1,
@@ -891,29 +911,9 @@
       });
       const mesh = new THREE.Mesh(geo, mat);
       mesh.receiveShadow = true;
+      mesh.userData.obsTex = tex;
+      mesh.userData.obsCanvasEntry = entry;
       return mesh;
-    }
-
-    _updateRoadOverlayUVs(overlay, obs) {
-      const posAttr = overlay.geometry.attributes.position;
-      const uvAttr = overlay.geometry.attributes.uv;
-      const rot = obs.rot || 0;
-      const cosR = Math.cos(rot);
-      const sinR = Math.sin(rot);
-      const S = this.trackSurface.arenaSize || 2.0;
-      const halfS = S * 0.5;
-
-      for (let i = 0; i < posAttr.count; i++) {
-        const lx = posAttr.getX(i);
-        const lz = posAttr.getZ(i);
-        // Three.js rotation.y = rot: world (wx, wz) = obs + (lx*cos + lz*sin, -lx*sin + lz*cos)
-        const wx = obs.x + lx * cosR + lz * sinR;
-        const wz = obs.z - lx * sinR + lz * cosR;
-        const u = (wx + halfS) / S;
-        const v = 1 - (wz + halfS) / S;
-        uvAttr.setXY(i, u, v);
-      }
-      uvAttr.needsUpdate = true;
     }
 
     clearTrail() {
@@ -985,25 +985,41 @@
       this.pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
       this.pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
       this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+      const hit = new THREE.Vector3();
+      if (this.raycaster.ray.intersectPlane(this.groundPlane, hit)) {
+        return hit;
+      }
+      return null;
+    }
 
-      // When drawing (brush/line/bezier/eraser), hit drivable 3D structures first so lines paint directly on bridges!
-      if (this.editorActive && (this.editorTool === 'brush' || this.editorTool === 'line' || this.editorTool === 'bezier' || this.editorTool === 'eraser')) {
-        const drivableMeshes = [];
-        for (const m of this.obstacleMeshes.values()) {
-          const t = m.userData && m.userData.obsType;
-          if (t === 'bridge' || t === 'ramp' || t === 'prism' || t === 'platform') {
-            drivableMeshes.push(m);
-          }
+    _getDrawTarget(event) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      this.pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+      this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+
+      // Check drivable 3D structures first: drawing on a bridge/platform paints ONLY on that object!
+      const drivableMeshes = [];
+      for (const m of this.obstacleMeshes.values()) {
+        const t = m.userData && m.userData.obsType;
+        if (t === 'bridge' || t === 'ramp' || t === 'prism' || t === 'platform') {
+          drivableMeshes.push(m);
         }
-        if (drivableMeshes.length) {
-          const hits = this.raycaster.intersectObjects(drivableMeshes, true);
-          if (hits.length) return hits[0].point;
+      }
+      if (drivableMeshes.length) {
+        const hits = this.raycaster.intersectObjects(drivableMeshes, true);
+        if (hits.length) {
+          let obj = hits[0].object;
+          while (obj && (!obj.userData || !obj.userData.obstacleId)) obj = obj.parent;
+          const obsId = obj && obj.userData ? obj.userData.obstacleId : null;
+          const obs = obsId ? this.trackSurface.obstacles.find(o => o.id === obsId) : null;
+          if (obs) return { pt: hits[0].point, obs };
         }
       }
 
       const hit = new THREE.Vector3();
       if (this.raycaster.ray.intersectPlane(this.groundPlane, hit)) {
-        return hit;
+        return { pt: hit, obs: null };
       }
       return null;
     }
@@ -1020,18 +1036,36 @@
 
         // Track editor mode takes precedence
         if (this.editorActive) {
-          const pt = this._getGroundPoint(e);
+          const isDrawTool = (this.editorTool === 'brush' || this.editorTool === 'eraser' || this.editorTool === 'line' || this.editorTool === 'bezier');
+          const target = isDrawTool ? this._getDrawTarget(e) : null;
+          const pt = target ? target.pt : this._getGroundPoint(e);
           if (!pt) return;
           if (this.editorTool === 'brush' || this.editorTool === 'eraser') {
             this.isDrawing = true;
+            this._drawnObsIds = new Set();
+            this._drewOnFloor = false;
             this.lastDrawPt = { x: pt.x, z: pt.z };
-            this.trackSurface.drawWorldBrushSegment(pt.x, pt.z, pt.x + 0.0005, pt.z + 0.0005, this.lineWidthMm, this.editorTool === 'eraser');
+            if (target && target.obs) {
+              this.trackSurface.drawOnObstacleSegment(target.obs, pt.x, pt.z, pt.x + 0.0005, pt.z + 0.0005, this.lineWidthMm, this.editorTool === 'eraser');
+              this._drawnObsIds.add(target.obs.id);
+            } else {
+              this.trackSurface.drawWorldBrushSegment(pt.x, pt.z, pt.x + 0.0005, pt.z + 0.0005, this.lineWidthMm, this.editorTool === 'eraser');
+              this._drewOnFloor = true;
+            }
             this.controls.enabled = false;
           } else if (this.editorTool === 'line') {
             if (!this.lineStartPoint) {
-              this.lineStartPoint = { x: pt.x, z: pt.z };
+              this.lineStartPoint = { x: pt.x, z: pt.z, obs: target ? target.obs : null };
             } else {
-              this.trackSurface.drawWorldBrushSegment(this.lineStartPoint.x, this.lineStartPoint.z, pt.x, pt.z, this.lineWidthMm, false);
+              const targetObs = (target && target.obs) || this.lineStartPoint.obs;
+              if (targetObs) {
+                this.trackSurface.drawOnObstacleSegment(targetObs, this.lineStartPoint.x, this.lineStartPoint.z, pt.x, pt.z, this.lineWidthMm, false);
+                this.trackSurface.finalizeObstacleDrawing(targetObs);
+                if (this.trackSurface.onChangeCallback) this.trackSurface.onChangeCallback('obstacles');
+              } else {
+                this.trackSurface.drawWorldBrushSegment(this.lineStartPoint.x, this.lineStartPoint.z, pt.x, pt.z, this.lineWidthMm, false);
+                if (this.trackSurface.onChangeCallback) this.trackSurface.onChangeCallback('floor');
+              }
               this.lineStartPoint = null;
               this.previewLine.visible = false;
             }
@@ -1039,6 +1073,7 @@
             this.bezierPoints.push({ x: pt.x, z: pt.z });
             if (this.bezierPoints.length === 3) {
               this.trackSurface.drawWorldBezier(this.bezierPoints[0], this.bezierPoints[1], this.bezierPoints[2], this.lineWidthMm);
+              if (this.trackSurface.onChangeCallback) this.trackSurface.onChangeCallback('floor');
               this.bezierPoints = [];
               this.previewLine.visible = false;
             }
@@ -1046,10 +1081,14 @@
             const added = this.trackSurface.addObstacle(this.editorTool, pt.x, pt.z);
             this.syncObstacles();
             this.selectObstacle(added.id);
+            if (global.MicrobitAudio && global.MicrobitAudio.playClick) global.MicrobitAudio.playClick();
           } else if (this.editorTool === 'move_obs' || this.editorTool === 'delete_obs') {
-            const obsHits = this.raycaster.intersectObjects(Array.from(this.obstacleMeshes.values()), false);
+            const obsHits = this.raycaster.intersectObjects(Array.from(this.obstacleMeshes.values()), true);
             if (obsHits.length) {
-              const id = obsHits[0].object.userData.obstacleId;
+              let obj = obsHits[0].object;
+              while (obj && (!obj.userData || !obj.userData.obstacleId)) obj = obj.parent;
+              const id = obj && obj.userData ? obj.userData.obstacleId : null;
+              if (!id) return;
               if (this.editorTool === 'delete_obs') {
                 this.trackSurface.removeObstacle(id);
                 this.syncObstacles();
@@ -1099,12 +1138,23 @@
 
       dom.addEventListener('pointermove', (e) => {
         if (this.editorActive) {
+          if (this.isDrawing && this.lastDrawPt) {
+            const target = this._getDrawTarget(e);
+            if (!target) return;
+            const pt = target.pt;
+            if (target.obs) {
+              this.trackSurface.drawOnObstacleSegment(target.obs, this.lastDrawPt.x, this.lastDrawPt.z, pt.x, pt.z, this.lineWidthMm, this.editorTool === 'eraser');
+              if (this._drawnObsIds) this._drawnObsIds.add(target.obs.id);
+            } else {
+              this.trackSurface.drawWorldBrushSegment(this.lastDrawPt.x, this.lastDrawPt.z, pt.x, pt.z, this.lineWidthMm, this.editorTool === 'eraser');
+              this._drewOnFloor = true;
+            }
+            this.lastDrawPt = { x: pt.x, z: pt.z };
+            return;
+          }
           const pt = this._getGroundPoint(e);
           if (!pt) return;
-          if (this.isDrawing && this.lastDrawPt) {
-            this.trackSurface.drawWorldBrushSegment(this.lastDrawPt.x, this.lastDrawPt.z, pt.x, pt.z, this.lineWidthMm, this.editorTool === 'eraser');
-            this.lastDrawPt = { x: pt.x, z: pt.z };
-          } else if (this.editorTool === 'line' && this.lineStartPoint) {
+          if (this.editorTool === 'line' && this.lineStartPoint) {
             this._updatePreviewLine([this.lineStartPoint, { x: pt.x, z: pt.z }]);
           } else if (this.editorTool === 'bezier' && this.bezierPoints.length > 0) {
             const pts = [...this.bezierPoints, { x: pt.x, z: pt.z }];
@@ -1170,9 +1220,22 @@
         const wasDrawing = !!this.isDrawing;
         this.draggingObstacleId = null;
         this.isDrawing = false;
-        if ((wasObsDrag || wasDrawing) && this.trackSurface.onChangeCallback) {
-          this.trackSurface.onChangeCallback(wasDrawing ? 'floor' : 'obstacles');
+
+        if (wasDrawing && this._drawnObsIds && this._drawnObsIds.size > 0) {
+          for (const oid of this._drawnObsIds) {
+            const o = this.trackSurface.obstacles.find(x => x.id === oid);
+            if (o) this.trackSurface.finalizeObstacleDrawing(o);
+          }
+          if (this.trackSurface.onChangeCallback) this.trackSurface.onChangeCallback('obstacles');
         }
+        if (wasDrawing && this._drewOnFloor && this.trackSurface.onChangeCallback) {
+          this.trackSurface.onChangeCallback('floor');
+        }
+        if (wasObsDrag && this.trackSurface.onChangeCallback) {
+          this.trackSurface.onChangeCallback('obstacles');
+        }
+        this._drawnObsIds = null;
+        this._drewOnFloor = false;
         this.lastDrawPt = null;
         if (this.cameraMode === 'orbit' || this.cameraMode === 'top') {
           this.controls.enabled = true;
@@ -1210,6 +1273,14 @@
       if (this.trackSurface.dirty) {
         this.floorTexture.needsUpdate = true;
         this.trackSurface.dirty = false;
+      }
+      // Refresh any per-obstacle drawing textures (local brush or remote LAN sync!)
+      for (const m of this.obstacleMeshes.values()) {
+        const ov = m.userData && m.userData.roadOverlay;
+        if (ov && ov.userData && ov.userData.obsCanvasEntry && ov.userData.obsCanvasEntry.dirty) {
+          ov.userData.obsTex.needsUpdate = true;
+          ov.userData.obsCanvasEntry.dirty = false;
+        }
       }
 
       // Sync each robot model

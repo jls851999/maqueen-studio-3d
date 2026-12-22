@@ -371,21 +371,21 @@
       const id = 'obs_' + Math.random().toString(36).slice(2, 8);
       let obs;
       if (type === 'wall') {
-        obs = { id, type: 'box', x, y: 0, z, w: 0.28, d: 0.05, h: 0.11, rot: 0, color: '#475569' };
+        obs = { id, type: 'box', x, y: 0, z, w: 0.28, d: 0.05, h: 0.11, rot: 0, color: '#334155' };
       } else if (type === 'cone') {
-        obs = { id, type: 'cone', x, y: 0, z, radius: 0.048, h: 0.12, color: '#f97316' };
+        obs = { id, type: 'cone', x, y: 0, z, radius: 0.048, h: 0.12, color: '#52525b' };
       } else if (type === 'cylinder') {
-        obs = { id, type: 'cylinder', x, y: 0, z, radius: 0.055, h: 0.11, color: '#eab308' };
+        obs = { id, type: 'cylinder', x, y: 0, z, radius: 0.055, h: 0.11, color: '#4b5563' };
       } else if (type === 'ramp') {
-        obs = { id, type: 'ramp', x, y: 0, z, w: 0.24, d: 0.34, h: 0.050, rot: 0, color: '#06b6d4' };
+        obs = { id, type: 'ramp', x, y: 0, z, w: 0.24, d: 0.34, h: 0.050, rot: 0, color: '#3f4a5a' };
       } else if (type === 'prism') {
-        obs = { id, type: 'prism', x, y: 0, z, w: 0.24, d: 0.38, h: 0.042, rot: 0, color: '#8b5cf6' };
+        obs = { id, type: 'prism', x, y: 0, z, w: 0.24, d: 0.38, h: 0.042, rot: 0, color: '#374151' };
       } else if (type === 'bridge') {
-        obs = { id, type: 'bridge', x, y: 0, z, w: 0.24, d: 0.68, h: 0.055, rot: 0, color: '#10b981' };
+        obs = { id, type: 'bridge', x, y: 0, z, w: 0.24, d: 0.68, h: 0.055, rot: 0, color: '#3b4754' };
       } else if (type === 'platform') {
-        obs = { id, type: 'platform', x, y: 0.050, z, w: 0.32, d: 0.32, h: 0.014, rot: 0, color: '#3b82f6' };
+        obs = { id, type: 'platform', x, y: 0.050, z, w: 0.32, d: 0.32, h: 0.014, rot: 0, color: '#475569' };
       } else {
-        obs = { id, type: 'box', x, y: 0, z, w: 0.10, d: 0.10, h: 0.10, rot: 0, color: '#ea580c' };
+        obs = { id, type: 'box', x, y: 0, z, w: 0.10, d: 0.10, h: 0.10, rot: 0, color: '#475569' };
       }
       this.obstacles.push(obs);
       if (this.onChangeCallback) this.onChangeCallback('obstacles');
@@ -394,7 +394,108 @@
 
     removeObstacle(id) {
       this.obstacles = this.obstacles.filter(o => o.id !== id);
+      if (this._obsCanvases) this._obsCanvases.delete(id);
       if (this.onChangeCallback) this.onChangeCallback('obstacles');
+    }
+
+    /**
+     * Each drivable 3D structure (bridge, ramp, prism, platform) gets its OWN independent 256x256
+     * drawing canvas so drawings on the floor stay on the floor, and drawings on a bridge stay on that bridge!
+     */
+    getObstacleCanvas(obs) {
+      if (!this._obsCanvases) this._obsCanvases = new Map();
+      let entry = this._obsCanvases.get(obs.id);
+      if (!entry) {
+        const size = 256;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        // Matte dark-ish road grey (luminance ~0.52 -> IR reads 1 = background; black line reads 0!)
+        ctx.fillStyle = '#7e8896';
+        ctx.fillRect(0, 0, size, size);
+        // Subtle grip texture lines
+        ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+        ctx.lineWidth = 2;
+        for (let y = 12; y < size; y += 16) {
+          ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(size, y); ctx.stroke();
+        }
+        entry = {
+          canvas,
+          ctx,
+          size,
+          imageData: ctx.getImageData(0, 0, size, size).data,
+          loadedDataUrl: null,
+          dirty: true
+        };
+        this._obsCanvases.set(obs.id, entry);
+      }
+      if (obs.drawingDataUrl && obs.drawingDataUrl !== entry.loadedDataUrl) {
+        entry.loadedDataUrl = obs.drawingDataUrl;
+        const img = new Image();
+        img.onload = () => {
+          entry.ctx.drawImage(img, 0, 0, entry.size, entry.size);
+          entry.imageData = entry.ctx.getImageData(0, 0, entry.size, entry.size).data;
+          entry.dirty = true;
+        };
+        img.src = obs.drawingDataUrl;
+      }
+      return entry;
+    }
+
+    _worldToObstaclePx(obs, wx, wz, size) {
+      const rot = obs.rot || 0;
+      const cosR = Math.cos(rot);
+      const sinR = Math.sin(rot);
+      const relX = wx - obs.x;
+      const relZ = wz - obs.z;
+      const lx = relX * cosR - relZ * sinR;
+      const lz = relX * sinR + relZ * cosR;
+      const w = obs.w || 0.24;
+      const d = obs.d || (obs.type === 'bridge' ? 0.68 : 0.34);
+      const u = (lx + w * 0.5) / w;
+      const v = (lz + d * 0.5) / d;
+      return { u, v, px: u * size, py: v * size };
+    }
+
+    drawOnObstacleSegment(obs, x1, z1, x2, z2, widthMm = 18, erase = false) {
+      const entry = this.getObstacleCanvas(obs);
+      const p1 = this._worldToObstaclePx(obs, x1, z1, entry.size);
+      const p2 = this._worldToObstaclePx(obs, x2, z2, entry.size);
+      const avgDim = ((obs.w || 0.24) + (obs.d || 0.40)) * 0.5;
+      const pxPerM = entry.size / Math.max(0.1, avgDim);
+      const ctx = entry.ctx;
+      ctx.save();
+      ctx.strokeStyle = erase ? '#7e8896' : '#0b0d12';
+      ctx.lineWidth = Math.max(4, (widthMm / 1000) * pxPerM);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(p1.px, p1.py);
+      ctx.lineTo(p2.px, p2.py);
+      ctx.stroke();
+      ctx.restore();
+      entry.imageData = ctx.getImageData(0, 0, entry.size, entry.size).data;
+      entry.dirty = true;
+    }
+
+    finalizeObstacleDrawing(obs) {
+      const entry = this.getObstacleCanvas(obs);
+      obs.drawingDataUrl = entry.canvas.toDataURL('image/png');
+      entry.loadedDataUrl = obs.drawingDataUrl;
+    }
+
+    sampleObstacleLuminance(obs, wx, wz) {
+      const entry = this.getObstacleCanvas(obs);
+      const p = this._worldToObstaclePx(obs, wx, wz, entry.size);
+      if (p.u < 0 || p.u >= 1 || p.v < 0 || p.v >= 1) return null;
+      const px = Math.floor(p.u * entry.size);
+      const py = Math.floor(p.v * entry.size);
+      const idx = (py * entry.size + px) * 4;
+      const r = entry.imageData[idx];
+      const g = entry.imageData[idx + 1];
+      const b = entry.imageData[idx + 2];
+      return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
     }
 
     exportFloorForLan() {
