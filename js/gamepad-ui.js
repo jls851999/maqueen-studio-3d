@@ -57,7 +57,6 @@
             <div class="gp-title-row">
               <span class="gp-badge">DFR0536 V4.0</span>
               <span class="gp-title" id="gp-title-text">Télécommande micro:bit #2</span>
-              <button type="button" class="btn-sm gp-add-btn" id="gp-add-btn" title="Ajouter une nouvelle télécommande micro:bit">+ Manette</button>
             </div>
             <div class="gp-board-tabs" id="gp-board-tabs" style="display:none"></div>
             <div class="gp-hw-bar">
@@ -65,7 +64,7 @@
               <button type="button" class="btn-sm gp-hw-btn" id="gp-hw-connect-btn" title="Connecter une manette Switch, PS5 ou Xbox (USB ou Bluetooth)">🎮 PS5 / Xbox / Switch</button>
             </div>
             <div class="gp-hw-help" id="gp-hw-help" style="display:none">
-              Branchez votre manette <strong>Switch, PS5 ou Xbox</strong> en USB ou Bluetooth, puis <strong>appuyez sur n'importe quel bouton</strong> pour l'activer (sans vibration). Avec 2 manettes branchées, chacune pilote automatiquement sa télécommande !
+              Branchez votre manette <strong>Switch, PS5 ou Xbox</strong> en USB ou Bluetooth, puis <strong>appuyez sur n'importe quel bouton</strong> pour l'activer (sans vibration).
             </div>
           </div>
 

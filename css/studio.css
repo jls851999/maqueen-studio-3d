@@ -1359,3 +1359,104 @@ select:focus, input:focus {
 
 .toast.is-error { border-left-color: var(--accent-danger); }
 .toast.is-info  { border-left-color: var(--accent-cyan); }
+
+/* ============================================================
+   Automatic Local Network (LAN) Button & Split-Screen Arena
+   ============================================================ */
+.btn-lan-auto {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(6, 182, 212, 0.25)) !important;
+  border-color: rgba(16, 185, 129, 0.75) !important;
+  color: #a7f3d0 !important;
+  font-weight: 700 !important;
+  animation: lanPulse 2.2s ease-in-out infinite;
+}
+
+.btn-lan-auto.is-joined {
+  background: linear-gradient(135deg, rgba(239, 68, 68, 0.22), rgba(245, 158, 11, 0.2)) !important;
+  border-color: rgba(239, 68, 68, 0.65) !important;
+  color: #fecaca !important;
+  animation: none;
+}
+
+@keyframes lanPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45); }
+  50% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+}
+
+.lan-arena-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.16), rgba(6, 182, 212, 0.14));
+  border-bottom: 1px solid rgba(16, 185, 129, 0.45);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.lan-arena-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.lan-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 8px #10b981;
+  flex-shrink: 0;
+}
+
+.lan-arena-title {
+  font-size: 11px;
+  letter-spacing: 0.05em;
+  color: #6ee7b7;
+}
+
+.lan-arena-players {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.lan-player-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 10.5px;
+  color: var(--text-primary);
+}
+
+.lan-player-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.lan-arena-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 50 / 50 Split-Screen LAN Mode: Private IDE on the left, Shared LAN Arena on the right */
+.workspace.is-lan-mode:not(.is-sim-expanded) .pane-ide {
+  width: 44% !important;
+  min-width: 300px;
+}
+
+.workspace.is-lan-mode .pane-stage {
+  border-left: 2px solid rgba(16, 185, 129, 0.55);
+}
+

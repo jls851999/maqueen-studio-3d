@@ -223,7 +223,7 @@
         this.scheduleAutosave();
       };
 
-      // 6. Local & LAN Multiplayer Arena (BroadcastChannel multi-tab + WebRTC P2P LAN)
+      // 6. Automatic Local Network (LAN) & Multi-Tab Arena
       if (global.MultiplayerArena) {
         this.multiplayer = new global.MultiplayerArena({
           onRemoteRadio: (msg) => {
@@ -232,13 +232,20 @@
           onRemoteRobotRemoved: (remoteKey) => {
             if (this.scene3D) this.scene3D.removeRobot(remoteKey);
           },
+          onRemoteTrackChange: (trackId) => {
+            const sel = document.getElementById('quick-track-select');
+            if (sel && sel.value !== trackId) {
+              sel.value = trackId;
+              this.trackSurface.loadPresetTrack(trackId, this.scene3D.lineWidthMm);
+              this.resetRobotsPosition();
+              this.toast(`Piste LAN synchronisée : ${trackId}`, 'info');
+            }
+          },
           onStatusChange: (st) => this._updateMultiplayerUI(st)
         });
         this.radioBus.onExternalBroadcast = (sender, packet) => {
           this.multiplayer.broadcastRadioPacket(sender, packet);
         };
-        // Auto-join default local browser room so 2 tabs immediately see each other
-        this.multiplayer.joinRoom('ARENE-1');
       }
     }
 
@@ -608,11 +615,13 @@
 
     resetRobotsPosition() {
       const sp = this.trackSurface.spawnPose;
+      const lanSlot = this.multiplayer && this.multiplayer.inArena ? this.multiplayer.getArenaSlotIndex() : 0;
+      const lateralOffset = lanSlot === 0 ? 0 : (lanSlot % 2 === 1 ? 0.16 * Math.ceil(lanSlot / 2) : -0.16 * (lanSlot / 2));
       let robotIdx = 0;
       for (const b of this.boards) {
         if (!b.physics) continue;
         const offset = robotIdx * 0.14;
-        b.physics.reset(sp.x, sp.z - offset, sp.theta);
+        b.physics.reset(sp.x + lateralOffset, sp.z - offset, sp.theta);
         b.physics.updateSensors(this.trackSurface, this.trackSurface.obstacles);
         robotIdx++;
       }
@@ -666,17 +675,85 @@
       }
     }
 
+    enterLanArena() {
+      if (!this.multiplayer || this.multiplayer.inArena) return;
+      this.multiplayer.enterArena();
+      const ws = document.getElementById('workspace');
+      const bar = document.getElementById('lan-arena-bar');
+      if (ws) ws.classList.add('is-lan-mode');
+      if (bar) bar.style.display = 'flex';
+      this.resetRobotsPosition();
+      setTimeout(() => this.scene3D && this.scene3D.resize(), 40);
+      this.toast('Mode Réseau Local activé ! Chacun programme son micro:bit de son côté.', 'success');
+    }
+
+    leaveLanArena() {
+      if (!this.multiplayer || !this.multiplayer.inArena) return;
+      this.multiplayer.leaveArena();
+      const ws = document.getElementById('workspace');
+      const bar = document.getElementById('lan-arena-bar');
+      if (ws) ws.classList.remove('is-lan-mode');
+      if (bar) bar.style.display = 'none';
+      setTimeout(() => this.scene3D && this.scene3D.resize(), 40);
+      this.toast('Réseau local quitté — retour en mode solo.', 'info');
+    }
+
     _updateMultiplayerUI(st) {
       const badge = document.getElementById('mp-peer-badge');
       const statusEl = document.getElementById('mp-status-text');
-      if (badge) badge.textContent = `(${st.peerCount})`;
+      const autoBtn = document.getElementById('btn-lan-auto');
+      const joinBtn = document.getElementById('btn-mp-join');
+      const leaveBtn = document.getElementById('btn-mp-leave');
+      const playersEl = document.getElementById('lan-arena-players');
+      const nameIn = document.getElementById('mp-player-name');
+
+      if (nameIn && !nameIn.value && st.playerName) {
+        nameIn.value = st.playerName;
+      }
+
+      if (badge) {
+        badge.textContent = `(${st.inArena ? st.arenaPeerCount : st.discoveredCount})`;
+      }
+
+      // Dynamic topbar button: appears automatically when another PC/tab is detected on the same network!
+      if (autoBtn) {
+        const shouldShow = st.discoveredCount > 0 || st.inArena;
+        autoBtn.style.display = shouldShow ? '' : 'none';
+        autoBtn.classList.toggle('is-joined', !!st.inArena);
+        if (st.inArena) {
+          const total = st.arenaPeerCount + 1;
+          autoBtn.textContent = `🌐 Arène LAN (${total}) · Quitter`;
+        } else {
+          const n = st.discoveredCount;
+          autoBtn.textContent = `🌐 Réseau local (${n} PC) · Rejoindre`;
+        }
+      }
+
+      if (joinBtn) joinBtn.style.display = st.inArena ? 'none' : '';
+      if (leaveBtn) leaveBtn.style.display = st.inArena ? '' : 'none';
+
+      // Render connected player chips inside the LAN Arena header bar
+      if (playersEl && st.inArena) {
+        const toHex = (c) => '#' + Number(c || 0x10b981).toString(16).padStart(6, '0');
+        let html = `<span class="lan-player-chip"><span class="lan-player-dot" style="background:${toHex(st.playerColor)}"></span>${st.playerName} (Toi)</span>`;
+        for (const p of (st.peers || [])) {
+          if (!p.inArena) continue;
+          html += `<span class="lan-player-chip"><span class="lan-player-dot" style="background:${toHex(p.color)}"></span>${p.name}</span>`;
+        }
+        playersEl.innerHTML = html;
+      }
+
       if (statusEl) {
         const parts = [];
-        if (st.connected) parts.push(`Salon ${st.room} actif`);
-        else parts.push('Salon local déconnecté');
-        if (st.lanConnected) parts.push('LAN P2P connecté');
-        parts.push(`${st.peerCount} autre(s) joueur(s)`);
-        if (st.remoteRobotCount) parts.push(`${st.remoteRobotCount} robot(s) distant(s)`);
+        if (st.customRoom) parts.push(`Salon privé : ${st.customRoom}`);
+        else parts.push(st.brokerConnected ? 'Auto Wi-Fi LAN actif' : 'Mode onglets locaux');
+        if (st.inArena) {
+          parts.push(`Dans l'arène (${st.arenaPeerCount + 1} joueur(s), ${st.remoteRobotCount} robot(s) distant(s))`);
+        } else if (st.discoveredCount > 0) {
+          parts.push(`${st.discoveredCount} autre(s) PC détecté(s) sur le réseau !`);
+        } else {
+          parts.push('Aucun autre PC détecté pour le moment');
+        }
         statusEl.textContent = parts.join(' · ');
       }
     }
@@ -1243,6 +1320,9 @@
       document.getElementById('quick-track-select').addEventListener('change', (e) => {
         this.trackSurface.loadPresetTrack(e.target.value, this.scene3D.lineWidthMm);
         this.resetRobotsPosition();
+        if (this.multiplayer && this.multiplayer.inArena) {
+          this.multiplayer.broadcastTrackPreset(e.target.value);
+        }
       });
 
       // Visual overlays
@@ -1429,68 +1509,60 @@
         this.toast(`Carte ajoutée : ${nb.name}`, 'info');
       });
 
-      // Multiplayer / LAN Arena Controls
+      // Automatic LAN Arena Controls (Topbar button, LAN header bar, and Drawer tab)
       if (this.multiplayer) {
+        const autoBtn = document.getElementById('btn-lan-auto');
+        const leaveBarBtn = document.getElementById('btn-lan-leave-bar');
+        const fullLanBtn = document.getElementById('btn-lan-fullscreen');
+        const nameIn = document.getElementById('mp-player-name');
         const roomIn = document.getElementById('mp-room-input');
-        const lanIn = document.getElementById('mp-lan-code');
-        document.getElementById('btn-mp-join').addEventListener('click', () => {
-          const room = (roomIn.value || 'ARENE-1').trim().toUpperCase();
-          roomIn.value = room;
-          this.multiplayer.joinRoom(room);
-          this.toast(`Connecté au salon local : ${room}`, 'success');
-        });
-        document.getElementById('btn-mp-leave').addEventListener('click', () => {
-          this.multiplayer.leaveRoom();
-          this.toast('Salon multijoueur quitté', 'info');
-        });
-        document.getElementById('btn-lan-host').addEventListener('click', async () => {
-          try {
-            this.toast('Création du code LAN P2P…', 'info');
-            const code = await this.multiplayer.createLanOffer();
-            lanIn.value = code;
-            lanIn.select();
-            if (navigator.clipboard) navigator.clipboard.writeText(code).catch(() => {});
-            this.toast('Code LAN créé et copié ! Envoyez-le à votre ami (étape 2).', 'success');
-          } catch (err) {
-            this.toast('Erreur création LAN : ' + err.message, 'error');
-          }
-        });
-        document.getElementById('btn-lan-join').addEventListener('click', async () => {
-          const offer = lanIn.value.trim();
-          if (!offer) {
-            this.toast('Collez d\'abord le code d\'invitation LAN de l\'hôte.', 'error');
-            return;
-          }
-          try {
-            this.toast('Connexion LAN P2P…', 'info');
-            const answer = await this.multiplayer.acceptLanOffer(offer);
-            lanIn.value = answer;
-            lanIn.select();
-            if (navigator.clipboard) navigator.clipboard.writeText(answer).catch(() => {});
-            this.toast('Code réponse généré et copié ! Renvoyez-le à l\'hôte (étape 3).', 'success');
-          } catch (err) {
-            this.toast('Code LAN invalide : ' + err.message, 'error');
-          }
-        });
-        document.getElementById('btn-lan-accept').addEventListener('click', async () => {
-          const ans = lanIn.value.trim();
-          if (!ans) {
-            this.toast('Collez le code réponse de l\'invité.', 'error');
-            return;
-          }
-          try {
-            await this.multiplayer.acceptLanAnswer(ans);
-            this.toast('Connexion LAN P2P établie ! Combat de robots prêt !', 'success');
-          } catch (err) {
-            this.toast('Erreur validation LAN : ' + err.message, 'error');
-          }
-        });
-        document.getElementById('btn-lan-copy').addEventListener('click', () => {
-          if (!lanIn.value) return;
-          lanIn.select();
-          if (navigator.clipboard) navigator.clipboard.writeText(lanIn.value).catch(() => {});
-          this.toast('Code LAN copié !', 'info');
-        });
+        const joinBtn = document.getElementById('btn-mp-join');
+        const leaveBtn = document.getElementById('btn-mp-leave');
+        const applyRoomBtn = document.getElementById('btn-mp-apply-room');
+        const autoRoomBtn = document.getElementById('btn-mp-auto-room');
+
+        if (autoBtn) {
+          autoBtn.addEventListener('click', () => {
+            if (this.multiplayer.inArena) this.leaveLanArena();
+            else this.enterLanArena();
+          });
+        }
+        if (leaveBarBtn) {
+          leaveBarBtn.addEventListener('click', () => this.leaveLanArena());
+        }
+        if (fullLanBtn) {
+          fullLanBtn.addEventListener('click', () => {
+            const expBtn = document.getElementById('btn-expand-sim');
+            if (expBtn) expBtn.click();
+          });
+        }
+        if (joinBtn) {
+          joinBtn.addEventListener('click', () => this.enterLanArena());
+        }
+        if (leaveBtn) {
+          leaveBtn.addEventListener('click', () => this.leaveLanArena());
+        }
+        if (nameIn) {
+          nameIn.value = this.multiplayer.playerName;
+          nameIn.addEventListener('change', () => {
+            this.multiplayer.setPlayerName(nameIn.value);
+          });
+        }
+        if (applyRoomBtn && roomIn) {
+          applyRoomBtn.addEventListener('click', () => {
+            const code = roomIn.value.trim().toUpperCase();
+            roomIn.value = code;
+            this.multiplayer.setCustomRoom(code);
+            this.toast(code ? `Salon privé activé : ${code}` : 'Détection automatique Wi-Fi LAN activée', 'info');
+          });
+        }
+        if (autoRoomBtn && roomIn) {
+          autoRoomBtn.addEventListener('click', () => {
+            roomIn.value = '';
+            this.multiplayer.setCustomRoom('');
+            this.toast('Retour à la détection automatique du réseau local', 'info');
+          });
+        }
       }
 
       // Resizable Splitters
@@ -1666,6 +1738,7 @@
       this.gamepadUI.update(gpBoard ? gpBoard.runtime.state : null);
 
       // 2. Step Physics for all robot boards (when running & unpaused)
+      if (this.multiplayer) this.multiplayer.stepInterpolation(dt);
       const localRobotBoards = this.boards.filter(b => !!b.physics);
       const localPhysicsList = localRobotBoards.map(b => b.physics);
       const remotePhysicsList = this.multiplayer ? this.multiplayer.getRemotePhysicsList() : [];

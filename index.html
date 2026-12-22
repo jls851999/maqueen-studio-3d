@@ -64,7 +64,7 @@
   </script>
 
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310b981'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='14' fill='%23052e1e'%3EMQ%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="css/studio.css?v=20261221d" />
+  <link rel="stylesheet" href="css/studio.css?v=20261222a" />
 </head>
 <body>
   <noscript>
@@ -113,6 +113,7 @@
 
       <!-- I/O & Panel Toggles -->
       <div class="topbar-group">
+        <button id="btn-lan-auto" class="btn-sm btn-lan-auto" style="display:none" title="Un autre PC a été détecté sur le même réseau local — Cliquez pour rejoindre ou quitter l'arène LAN">🌐 Réseau local</button>
         <button id="btn-new-project" class="btn-sm" title="Nouveau projet vierge (efface la sauvegarde auto)">📄 Nouveau</button>
         <button id="btn-import-project" class="btn-sm" title="Importer un projet complet (.mqproj.json)">📂 Ouvrir</button>
         <input id="project-import-input" type="file" accept=".json,.mqproj" style="display:none" />
@@ -179,6 +180,19 @@
 
       <!-- CENTER PANE: 3D Three.js Scene + Track Editor + Telemetry Drawer -->
       <section class="pane pane-stage" id="pane-stage">
+        <!-- LAN Arena Active Header (shown only in Réseau Local mode) -->
+        <div class="lan-arena-bar" id="lan-arena-bar" style="display:none">
+          <div class="lan-arena-left">
+            <span class="lan-live-dot"></span>
+            <strong class="lan-arena-title">ARÈNE RÉSEAU LOCAL</strong>
+            <div class="lan-arena-players" id="lan-arena-players"></div>
+          </div>
+          <div class="lan-arena-actions">
+            <button type="button" id="btn-lan-fullscreen" class="btn-sm" title="Ouvrir la fenêtre de simulation réseau local en grand">⛶ Fenêtre LAN</button>
+            <button type="button" id="btn-lan-leave-bar" class="btn-sm btn-danger" title="Quitter le réseau local et revenir en mode solo">🚪 Quitter</button>
+          </div>
+        </div>
+
         <div class="viewport-wrap">
           <div id="scene-container"></div>
 
@@ -367,27 +381,24 @@
             <div class="drawer-panel" id="panel-multiplayer">
               <div class="mp-grid">
                 <div class="mp-card">
-                  <div class="mp-card-title">🌐 Salon Local (Même navigateur / Onglets)</div>
+                  <div class="mp-card-title">🌐 Réseau Local Automatique (Même Wi-Fi / Même PC)</div>
                   <div class="mp-row">
-                    <input id="mp-room-input" type="text" value="ARENE-1" placeholder="Nom du salon (ex: ARENE-1)" style="width:125px" />
-                    <button type="button" id="btn-mp-join" class="btn-sm btn-primary">Rejoindre</button>
-                    <button type="button" id="btn-mp-leave" class="btn-sm">Quitter</button>
+                    <input id="mp-player-name" type="text" placeholder="Ton pseudo (ex: Joueur 1)" style="width:130px" maxlength="20" />
+                    <button type="button" id="btn-mp-join" class="btn-sm btn-primary">⚔️ Rejoindre l'arène LAN</button>
+                    <button type="button" id="btn-mp-leave" class="btn-sm btn-danger" style="display:none">🚪 Quitter</button>
                   </div>
-                  <div class="mp-status" id="mp-status-text">Salon ARENE-1 actif · 0 autre joueur</div>
-                  <div class="mp-hint">Ouvrez 2 onglets dans ce salon : Joueur 1 en <strong>Groupe 1</strong>, Joueur 2 en <strong>Groupe 2</strong> → vos robots apparaissent dans la même arène et se percutent !</div>
+                  <div class="mp-status" id="mp-status-text">Recherche d'autres PC sur le même réseau…</div>
+                  <div class="mp-hint">Dès qu'un autre PC ouvre ce site sur le même Wi-Fi, le bouton <strong>🌐 Réseau local</strong> apparaît en haut. Chacun programme son propre micro:bit avec sa propre manette, et seuls les robots se rejoignent dans l'arène 3D !</div>
                 </div>
 
                 <div class="mp-card">
-                  <div class="mp-card-title">📡 Réseau Local Wi-Fi (2 PC / WebRTC P2P sans serveur)</div>
+                  <div class="mp-card-title">🔑 Code de salon privé (Optionnel · Réseaux différents)</div>
                   <div class="mp-row">
-                    <button type="button" id="btn-lan-host" class="btn-sm">1. Créer code LAN (Hôte)</button>
-                    <button type="button" id="btn-lan-join" class="btn-sm">2. Rejoindre (Invité)</button>
-                    <button type="button" id="btn-lan-accept" class="btn-sm">3. Valider réponse</button>
+                    <input id="mp-room-input" type="text" placeholder="Vide = Auto Wi-Fi (ex: COMBAT1)" style="flex:1;min-width:140px;font-family:var(--font-mono);font-size:11px" maxlength="20" />
+                    <button type="button" id="btn-mp-apply-room" class="btn-sm">Appliquer</button>
+                    <button type="button" id="btn-mp-auto-room" class="btn-sm" title="Revenir à la détection automatique du réseau local">Auto Wi-Fi</button>
                   </div>
-                  <div class="mp-row" style="margin-top:5px">
-                    <input id="mp-lan-code" type="text" placeholder="Collez ou copiez le code d'invitation LAN ici…" style="flex:1;min-width:140px;font-family:var(--font-mono);font-size:10.5px" />
-                    <button type="button" id="btn-lan-copy" class="btn-sm" title="Copier le code LAN">📋 Copier</button>
-                  </div>
+                  <div class="mp-hint">Laissez vide pour détecter automatiquement les PC sur le même réseau local. Entrez un même code (ex: <strong>CLASSE3B</strong>) si vous jouez depuis deux réseaux différents.</div>
                 </div>
               </div>
             </div>
@@ -416,6 +427,7 @@
         <label for="new-board-role">Matériel assigné</label>
         <select id="new-board-role">
           <option value="robot">2e Robot DFRobot Maqueen Lite (dans la scène 3D)</option>
+          <option value="gamepad">Télécommande Gamepad DFR0536</option>
           <option value="standalone">Station fixe / Relais Radio micro:bit</option>
         </select>
       </div>
@@ -442,16 +454,16 @@
   <script src="vendor/lzma_worker-min.js"></script>
 
   <!-- Simulator Modules -->
-  <script src="js/audio.js?v=20261221d"></script>
-  <script src="js/hex-codec.js?v=20261221d"></script>
-  <script src="js/physics.js?v=20261221d"></script>
-  <script src="js/track-editor.js?v=20261221d"></script>
-  <script src="js/scene3d.js?v=20261221d"></script>
-  <script src="js/runtime.js?v=20261221d"></script>
-  <script src="js/makecode-bridge.js?v=20261221d"></script>
-  <script src="js/gamepad-ui.js?v=20261221d"></script>
-  <script src="js/multiplayer.js?v=20261221d"></script>
-  <script src="js/presets.js?v=20261221d"></script>
-  <script src="js/app.js?v=20261221d"></script>
+  <script src="js/audio.js?v=20261222a"></script>
+  <script src="js/hex-codec.js?v=20261222a"></script>
+  <script src="js/physics.js?v=20261222a"></script>
+  <script src="js/track-editor.js?v=20261222a"></script>
+  <script src="js/scene3d.js?v=20261222a"></script>
+  <script src="js/runtime.js?v=20261222a"></script>
+  <script src="js/makecode-bridge.js?v=20261222a"></script>
+  <script src="js/gamepad-ui.js?v=20261222a"></script>
+  <script src="js/multiplayer.js?v=20261222a"></script>
+  <script src="js/presets.js?v=20261222a"></script>
+  <script src="js/app.js?v=20261222a"></script>
 </body>
 </html>
