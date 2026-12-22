@@ -389,8 +389,10 @@
     }
 
     syncFromState(physics, mbState, showUltrasonicCone) {
-      // Pose (with dynamic pitch/roll weight transfer in YXZ Euler order)
-      this.group.position.set(physics.x, 0, physics.z);
+      // Pose (with real 3D gravity elevation, wheelie pitch, roll, and combat flips in YXZ Euler order)
+      const tiltMag = Math.min(Math.PI, Math.max(Math.abs(physics.pitch || 0), Math.abs(physics.roll || 0)));
+      const flipOffsetY = tiltMag > 0.65 ? 0.036 * Math.sin(Math.min(Math.PI * 0.5, (tiltMag - 0.65) * 0.9)) : 0;
+      this.group.position.set(physics.x, (physics.y || 0) + flipOffsetY, physics.z);
       this.group.rotation.order = 'YXZ';
       this.group.rotation.set(physics.pitch || 0, physics.theta, physics.roll || 0);
 
@@ -685,13 +687,39 @@
             geo = new THREE.CylinderGeometry(obs.radius || 0.055, obs.radius || 0.055, obs.h || 0.11, 24);
           } else if (obs.type === 'cone') {
             geo = new THREE.ConeGeometry(obs.radius || 0.05, obs.h || 0.12, 24);
+          } else if (obs.type === 'ramp') {
+            const w = obs.w || 0.24;
+            const hz = (obs.d || 0.30) * 0.5;
+            const h = obs.h || 0.065;
+            const shape = new THREE.Shape();
+            shape.moveTo(-hz, 0);
+            shape.lineTo(hz, 0);
+            shape.lineTo(hz, h);
+            shape.closePath();
+            geo = new THREE.ExtrudeGeometry(shape, { depth: w, bevelEnabled: false });
+            geo.translate(0, 0, -w * 0.5);
+            geo.rotateY(-Math.PI / 2);
+            geo.computeVertexNormals();
+          } else if (obs.type === 'prism') {
+            const w = obs.w || 0.24;
+            const hz = (obs.d || 0.34) * 0.5;
+            const h = obs.h || 0.058;
+            const shape = new THREE.Shape();
+            shape.moveTo(-hz, 0);
+            shape.lineTo(hz, 0);
+            shape.lineTo(0, h);
+            shape.closePath();
+            geo = new THREE.ExtrudeGeometry(shape, { depth: w, bevelEnabled: false });
+            geo.translate(0, 0, -w * 0.5);
+            geo.rotateY(-Math.PI / 2);
+            geo.computeVertexNormals();
           } else {
             geo = new THREE.BoxGeometry(obs.w || 0.10, obs.h || 0.10, obs.d || 0.10);
           }
           const mat = new THREE.MeshStandardMaterial({
             color: obs.color || '#ea580c',
-            roughness: 0.42,
-            metalness: 0.12
+            roughness: (obs.type === 'ramp' || obs.type === 'prism') ? 0.55 : 0.42,
+            metalness: 0.14
           });
           mesh = new THREE.Mesh(geo, mat);
           mesh.castShadow = true;
@@ -700,7 +728,8 @@
           this.scene.add(mesh);
           this.obstacleMeshes.set(obs.id, mesh);
         }
-        mesh.position.set(obs.x, (obs.h || 0.10) * 0.5, obs.z);
+        const baseY = (obs.type === 'ramp' || obs.type === 'prism') ? 0 : (obs.h || 0.10) * 0.5;
+        mesh.position.set(obs.x, baseY, obs.z);
         mesh.rotation.y = obs.rot || 0;
       }
     }
@@ -815,7 +844,7 @@
               this.bezierPoints = [];
               this.previewLine.visible = false;
             }
-          } else if (this.editorTool === 'box' || this.editorTool === 'wall' || this.editorTool === 'cone') {
+          } else if (this.editorTool === 'box' || this.editorTool === 'wall' || this.editorTool === 'cone' || this.editorTool === 'ramp' || this.editorTool === 'prism') {
             this.trackSurface.addObstacle(this.editorTool, pt.x, pt.z);
             this.syncObstacles();
           } else if (this.editorTool === 'move_obs' || this.editorTool === 'delete_obs') {
@@ -878,8 +907,12 @@
           } else if (this.draggingObstacleId) {
             const obs = this.trackSurface.obstacles.find(o => o.id === this.draggingObstacleId);
             if (obs) {
-              obs.x = Math.max(-0.92, Math.min(0.92, pt.x));
-              obs.z = Math.max(-0.92, Math.min(0.92, pt.z));
+              if (e.shiftKey) {
+                obs.rot = Math.atan2(pt.x - obs.x, pt.z - obs.z);
+              } else {
+                obs.x = Math.max(-0.92, Math.min(0.92, pt.x));
+                obs.z = Math.max(-0.92, Math.min(0.92, pt.z));
+              }
               this.syncObstacles();
             }
           }

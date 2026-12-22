@@ -241,6 +241,12 @@
               this.toast(`Piste LAN synchronisée : ${trackId}`, 'info');
             }
           },
+          onRemoteHit: (hit) => {
+            const target = this.boards.find(b => b.physics && b.id === hit.targetBoardId) || this.getPrimaryRobotBoard();
+            if (target && target.physics) {
+              target.physics.applyExternalImpulse(hit.ix, hit.iy, hit.iz, hit.dPitch, hit.dRoll);
+            }
+          },
           onStatusChange: (st) => this._updateMultiplayerUI(st)
         });
         this.radioBus.onExternalBroadcast = (sender, packet) => {
@@ -746,6 +752,7 @@
       if (statusEl) {
         const parts = [];
         if (st.customRoom) parts.push(`Salon privé : ${st.customRoom}`);
+        else if (st.p2pCount > 0) parts.push('⚡ P2P Direct Wi-Fi (50 Hz)');
         else parts.push(st.brokerConnected ? 'Auto Wi-Fi LAN actif' : 'Mode onglets locaux');
         if (st.inArena) {
           parts.push(`Dans l'arène (${st.arenaPeerCount + 1} joueur(s), ${st.remoteRobotCount} robot(s) distant(s))`);
@@ -1752,7 +1759,10 @@
 
       // 2b. Resolve rigid-body Robot <-> Robot collisions (local vs local + local vs remote multiplayer!)
       if (this.simRunning && !this.simPaused && (localPhysicsList.length > 1 || remotePhysicsList.length > 0)) {
-        global.MaqueenPhysics.resolveRobotCollisions(localPhysicsList, remotePhysicsList);
+        const lanHits = global.MaqueenPhysics.resolveRobotCollisions(localPhysicsList, remotePhysicsList);
+        if (this.multiplayer && lanHits && lanHits.length) {
+          for (const hit of lanHits) this.multiplayer.sendCombatHit(hit);
+        }
       }
 
       // 2c. Update sensors (including HC-SR04 ultrasonic detection of opponent robots!)

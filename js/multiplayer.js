@@ -319,8 +319,14 @@
       this.onStatusChange = callbacks.onStatusChange || null;
       this.onRemoteRobotRemoved = callbacks.onRemoteRobotRemoved || null;
       this.onRemoteTrackChange = callbacks.onRemoteTrackChange || null;
+      this.onRemoteHit = callbacks.onRemoteHit || null;
+
+      // Direct local Wi-Fi WebRTC P2P DataChannels (zero copy-paste, signaled automatically via MQTT)
+      // peerId -> { pc, dc, open }
+      this._rtcPeers = new Map();
 
       this._lastBroadcastMs = 0;
+      this._lastMqttPoseMs = 0;
       this._bc = null;
       this._mqtt = null;
 
@@ -351,7 +357,7 @@
         this.lanKey = netKey;
       }
 
-      // 3. Connect lightweight MQTT-over-WSS client for cross-PC LAN discovery & sync
+      // 3. Connect lightweight MQTT-over-WSS client for cross-PC LAN discovery & WebRTC signaling
       this._mqtt = new MiniMqttClient(
         BROKER_URLS,
         (topic, payload) => this._onMqttMessage(topic, payload),
@@ -409,6 +415,10 @@
       return `maqueen3d/v2/${this.lanKey}/arena`;
     }
 
+    _topicSig() {
+      return `maqueen3d/v2/${this.lanKey}/sig`;
+    }
+
     _resubscribeMqtt() {
       if (!this._mqtt) return;
       for (const t of Array.from(this._mqtt.subscriptions)) {
@@ -417,6 +427,7 @@
       this._mqtt.subscribe(this._topicPresence());
       if (this.inArena) {
         this._mqtt.subscribe(this._topicArena());
+        this._mqtt.subscribe(this._topicSig());
       }
     }
 
@@ -468,6 +479,7 @@
       this.inArena = true;
       if (this._mqtt) {
         this._mqtt.subscribe(this._topicArena());
+        this._mqtt.subscribe(this._topicSig());
       }
       this._sendPresence();
       this._sendArena({
@@ -476,6 +488,12 @@
         name: this.playerName,
         color: this.playerColor
       });
+      // Automatically open direct local-Wi-Fi WebRTC P2P channels with any peers already in the arena
+      for (const [pid, info] of this.discoveredPeers.entries()) {
+        if (info.inArena && info.via !== 'local') {
+          this._maybeStartRtc(pid);
+        }
+      }
       this._notifyStatus();
     }
 
@@ -489,7 +507,9 @@
       this.inArena = false;
       if (this._mqtt) {
         this._mqtt.unsubscribe(this._topicArena());
+        this._mqtt.unsubscribe(this._topicSig());
       }
+      this._closeAllRtc();
       this._clearAllRemoteRobots();
       this._sendPresence();
       this._notifyStatus();
@@ -500,6 +520,149 @@
         this.remoteRobots.delete(key);
         if (this.onRemoteRobotRemoved) this.onRemoteRobotRemoved(key);
       }
+    }
+
+    // =========================================================================
+    // Automatic Direct LAN WebRTC P2P DataChannel (50 Hz, ~2-5ms local Wi-Fi!)
+    // =========================================================================
+    _sendSig(msg) {
+      if (!this._mqtt || !this._mqtt.connected) return;
+      this._mqtt.publish(this._topicSig(), JSON.stringify(msg));
+    }
+
+    _maybeStartRtc(remotePeerId) {
+      if (!this.inArena || typeof RTCPeerConnection === 'undefined') return;
+      if (this._rtcPeers.has(remotePeerId)) return;
+      // Deterministic initiator: smaller peerId creates the WebRTC offer
+      if (this.peerId < remotePeerId) {
+        this._createRtcConnection(remotePeerId, true);
+      }
+    }
+
+    _createRtcConnection(remotePeerId, isInitiator) {
+      this._closeRtcPeer(remotePeerId);
+      const pc = new RTCPeerConnection({
+        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+      });
+      const entry = { pc, dc: null, open: false, pendingIce: [] };
+      this._rtcPeers.set(remotePeerId, entry);
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          this._sendSig({
+            type: 'sig-ice',
+            from: this.peerId,
+            to: remotePeerId,
+            candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate
+          });
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
+          this._closeRtcPeer(remotePeerId);
+          this._notifyStatus();
+        }
+      };
+
+      const attachDc = (dc) => {
+        entry.dc = dc;
+        dc.onopen = () => {
+          entry.open = true;
+          this.broadcastLocalRobots(null, true);
+          this._notifyStatus();
+        };
+        dc.onclose = () => {
+          entry.open = false;
+          this._notifyStatus();
+        };
+        dc.onmessage = (ev) => {
+          try {
+            this._handleIncoming(JSON.parse(ev.data), 'p2p');
+          } catch (_) {}
+        };
+      };
+
+      if (isInitiator) {
+        // Unordered + 0 retransmits = zero TCP head-of-line lag (real multiplayer game netcode!)
+        const dc = pc.createDataChannel('mq3d', { ordered: false, maxRetransmits: 0 });
+        attachDc(dc);
+        pc.createOffer()
+          .then((offer) => pc.setLocalDescription(offer))
+          .then(() => {
+            this._sendSig({
+              type: 'sig-offer',
+              from: this.peerId,
+              to: remotePeerId,
+              sdp: pc.localDescription
+            });
+          })
+          .catch(() => this._closeRtcPeer(remotePeerId));
+      } else {
+        pc.ondatachannel = (ev) => attachDc(ev.channel);
+      }
+      return entry;
+    }
+
+    async _handleSig(msg) {
+      if (!this.inArena || msg.to !== this.peerId || !msg.from) return;
+      const remotePeerId = msg.from;
+      try {
+        if (msg.type === 'sig-offer' && msg.sdp) {
+          const entry = this._createRtcConnection(remotePeerId, false);
+          await entry.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          for (const c of entry.pendingIce.splice(0)) {
+            await entry.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+          }
+          const ans = await entry.pc.createAnswer();
+          await entry.pc.setLocalDescription(ans);
+          this._sendSig({
+            type: 'sig-answer',
+            from: this.peerId,
+            to: remotePeerId,
+            sdp: entry.pc.localDescription
+          });
+        } else if (msg.type === 'sig-answer' && msg.sdp) {
+          const entry = this._rtcPeers.get(remotePeerId);
+          if (entry && entry.pc && entry.pc.signalingState === 'have-local-offer') {
+            await entry.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+            for (const c of entry.pendingIce.splice(0)) {
+              await entry.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+            }
+          }
+        } else if (msg.type === 'sig-ice' && msg.candidate) {
+          const entry = this._rtcPeers.get(remotePeerId);
+          if (entry && entry.pc) {
+            if (entry.pc.remoteDescription) {
+              await entry.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+            } else {
+              entry.pendingIce.push(msg.candidate);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    _closeRtcPeer(remotePeerId) {
+      const entry = this._rtcPeers.get(remotePeerId);
+      if (!entry) return;
+      this._rtcPeers.delete(remotePeerId);
+      try { if (entry.dc) entry.dc.close(); } catch (_) {}
+      try { if (entry.pc) entry.pc.close(); } catch (_) {}
+    }
+
+    _closeAllRtc() {
+      for (const pid of Array.from(this._rtcPeers.keys())) {
+        this._closeRtcPeer(pid);
+      }
+    }
+
+    _getOpenP2PCount() {
+      let n = 0;
+      for (const e of this._rtcPeers.values()) {
+        if (e.open && e.dc && e.dc.readyState === 'open') n++;
+      }
+      return n;
     }
 
     _sendPresence() {
@@ -534,18 +697,42 @@
       }
     }
 
-    _sendArena(payload) {
+    _sendArena(payload, highFreqPose = false) {
       if (!this.inArena) return;
+      const serialized = JSON.stringify(payload);
+
+      // 1. Instant same-PC BroadcastChannel
       if (this._bc) {
         try { this._bc.postMessage(payload); } catch (_) {}
       }
+
+      // 2. Direct Local Wi-Fi WebRTC P2P DataChannels (~2-5ms latency!)
+      let p2pSent = 0;
+      for (const entry of this._rtcPeers.values()) {
+        if (entry.open && entry.dc && entry.dc.readyState === 'open') {
+          try {
+            entry.dc.send(serialized);
+            p2pSent++;
+          } catch (_) {}
+        }
+      }
+
+      // 3. MQTT fallback for peers that haven't established direct P2P yet
       if (this._mqtt && this._mqtt.connected) {
-        this._mqtt.publish(this._topicArena(), JSON.stringify(payload));
+        const remoteLanArenaPeers = Array.from(this.discoveredPeers.values()).filter(p => p.inArena && p.via !== 'local').length;
+        const allHaveP2P = remoteLanArenaPeers > 0 && p2pSent >= remoteLanArenaPeers;
+        if (!highFreqPose || !allHaveP2P) {
+          const now = performance.now();
+          if (!highFreqPose || now - this._lastMqttPoseMs >= 45) {
+            this._lastMqttPoseMs = now;
+            this._mqtt.publish(this._topicArena(), serialized);
+          }
+        }
       }
     }
 
     /**
-     * Broadcast local robots' 3D poses at ~25 Hz when in LAN Arena mode.
+     * Broadcast local robots' full 3D poses at 50 Hz over direct P2P (or ~22 Hz MQTT fallback).
      */
     broadcastLocalRobots(robotBoards, force = false) {
       if (robotBoards) this._lastLocalRobotBoards = robotBoards;
@@ -554,7 +741,8 @@
       if (!boards || !boards.length) return;
 
       const now = performance.now();
-      if (!force && now - this._lastBroadcastMs < 40) return;
+      const intervalMs = this._getOpenP2PCount() > 0 ? 20 : 35;
+      if (!force && now - this._lastBroadcastMs < intervalMs) return;
       this._lastBroadcastMs = now;
 
       const list = [];
@@ -566,12 +754,16 @@
           name: `${this.playerName} · ${b.name}`,
           accentColor: this.playerColor,
           x: Math.round(p.x * 10000) / 10000,
+          y: Math.round((p.y || 0) * 10000) / 10000,
           z: Math.round(p.z * 10000) / 10000,
           theta: Math.round(p.theta * 1000) / 1000,
           vx: Math.round(p.vx * 1000) / 1000,
+          vy: Math.round((p.vy || 0) * 1000) / 1000,
           vz: Math.round(p.vz * 1000) / 1000,
+          omega: Math.round((p.omega || 0) * 1000) / 1000,
           pitch: Math.round((p.pitch || 0) * 1000) / 1000,
           roll: Math.round((p.roll || 0) * 1000) / 1000,
+          flipped: !!p.flipped,
           wheelAngleL: Math.round(p.wheelAngleL * 100) / 100,
           wheelAngleR: Math.round(p.wheelAngleR * 100) / 100,
           mass: p.params.mass,
@@ -590,7 +782,25 @@
         type: 'robots',
         peerId: this.peerId,
         robots: list
-      });
+      }, true);
+    }
+
+    /**
+     * Send a real-time combat knockback & flip impulse when our local robot rams a remote robot!
+     */
+    sendCombatHit(hit) {
+      if (!this.inArena || !hit) return;
+      this._sendArena({
+        type: 'hit',
+        peerId: this.peerId,
+        targetPeerId: hit.targetPeerId,
+        targetBoardId: hit.targetBoardId,
+        ix: Math.round((hit.ix || 0) * 1000) / 1000,
+        iy: Math.round((hit.iy || 0) * 1000) / 1000,
+        iz: Math.round((hit.iz || 0) * 1000) / 1000,
+        dPitch: Math.round((hit.dPitch || 0) * 1000) / 1000,
+        dRoll: Math.round((hit.dRoll || 0) * 1000) / 1000
+      }, false);
     }
 
     /**
@@ -607,7 +817,7 @@
         group: sender.radioGroup,
         power: sender.radioPower,
         packet
-      });
+      }, false);
     }
 
     /**
@@ -619,7 +829,7 @@
         type: 'track',
         peerId: this.peerId,
         trackId
-      });
+      }, false);
     }
 
     /**
@@ -636,9 +846,13 @@
       return Math.max(0, ids.indexOf(this.peerId));
     }
 
-    _onMqttMessage(_topic, payload) {
+    _onMqttMessage(topic, payload) {
       try {
         const msg = JSON.parse(payload);
+        if (topic && topic.endsWith('/sig')) {
+          this._handleSig(msg);
+          return;
+        }
         this._handleIncoming(msg, 'lan');
       } catch (_) {}
     }
@@ -660,9 +874,11 @@
           lastSeen: now,
           via: via || 'lan'
         });
-        // Reply immediately when a brand-new peer appears so both sides see each other in <200ms
         if (!prev) {
           this._sendPresence();
+        }
+        if (this.inArena && msg.inArena && via !== 'local') {
+          this._maybeStartRtc(msg.peerId);
         }
         if (changed) this._notifyStatus();
         return;
@@ -670,6 +886,7 @@
 
       if (msg.type === 'bye') {
         this.discoveredPeers.delete(msg.peerId);
+        this._closeRtcPeer(msg.peerId);
         this._removePeerRobots(msg.peerId);
         this._notifyStatus();
         return;
@@ -687,6 +904,7 @@
           lastSeen: now,
           via: via || 'lan'
         });
+        if (via !== 'local') this._maybeStartRtc(msg.peerId);
         this.broadcastLocalRobots(null, true);
         this._notifyStatus();
         return;
@@ -695,6 +913,7 @@
       if (msg.type === 'arena-leave') {
         const p = this.discoveredPeers.get(msg.peerId);
         if (p) p.inArena = false;
+        this._closeRtcPeer(msg.peerId);
         this._removePeerRobots(msg.peerId);
         this._notifyStatus();
         return;
@@ -702,6 +921,11 @@
 
       if (msg.type === 'track' && msg.trackId && this.onRemoteTrackChange) {
         this.onRemoteTrackChange(msg.trackId);
+        return;
+      }
+
+      if (msg.type === 'hit' && msg.targetPeerId === this.peerId && this.onRemoteHit) {
+        this.onRemoteHit(msg);
         return;
       }
 
@@ -726,6 +950,7 @@
             statusChanged = true;
           }
         }
+        if (via !== 'local') this._maybeStartRtc(msg.peerId);
 
         const activeKeys = new Set();
         for (const r of msg.robots) {
@@ -736,8 +961,11 @@
 
           if (!existing) {
             const physLike = {
-              x: r.x, z: r.z, theta: r.theta, vx: r.vx || 0, vz: r.vz || 0,
-              pitch: r.pitch || 0, roll: r.roll || 0,
+              _peerId: msg.peerId,
+              _boardId: r.boardId,
+              x: r.x, y: r.y || 0, z: r.z, theta: r.theta,
+              vx: r.vx || 0, vy: r.vy || 0, vz: r.vz || 0, omega: r.omega || 0,
+              pitch: r.pitch || 0, roll: r.roll || 0, flipped: !!r.flipped,
               wheelAngleL: r.wheelAngleL || 0, wheelAngleR: r.wheelAngleR || 0,
               mass: r.mass || 0.1275,
               ledLeft: !!r.ledLeft, ledRight: !!r.ledRight,
@@ -749,26 +977,38 @@
             this.remoteRobots.set(key, {
               id: key,
               peerId: msg.peerId,
+              boardId: r.boardId,
               name: r.name || 'Robot distant',
               accentColor: r.accentColor || 0xec4899,
               physics: physLike,
-              target: { x: r.x, z: r.z, theta: r.theta, vx: r.vx || 0, vz: r.vz || 0 },
+              target: {
+                x: r.x, y: r.y || 0, z: r.z, theta: r.theta,
+                vx: r.vx || 0, vy: r.vy || 0, vz: r.vz || 0, omega: r.omega || 0,
+                pitch: r.pitch || 0, roll: r.roll || 0,
+                wheelAngleL: r.wheelAngleL || 0, wheelAngleR: r.wheelAngleR || 0,
+                rxTime: now
+              },
               mbState,
               lastSeen: now
             });
           } else {
             existing.name = r.name || existing.name;
             existing.accentColor = r.accentColor || existing.accentColor;
-            existing.target = { x: r.x, z: r.z, theta: r.theta, vx: r.vx || 0, vz: r.vz || 0 };
+            existing.target = {
+              x: r.x, y: r.y || 0, z: r.z, theta: r.theta,
+              vx: r.vx || 0, vy: r.vy || 0, vz: r.vz || 0, omega: r.omega || 0,
+              pitch: r.pitch || 0, roll: r.roll || 0,
+              wheelAngleL: r.wheelAngleL || 0, wheelAngleR: r.wheelAngleR || 0,
+              rxTime: now
+            };
             existing.mbState = mbState;
             existing.lastSeen = now;
             Object.assign(existing.physics, {
               vx: r.vx || 0,
+              vy: r.vy || 0,
               vz: r.vz || 0,
-              pitch: r.pitch || 0,
-              roll: r.roll || 0,
-              wheelAngleL: r.wheelAngleL || 0,
-              wheelAngleR: r.wheelAngleR || 0,
+              omega: r.omega || 0,
+              flipped: !!r.flipped,
               mass: r.mass || 0.1275,
               ledLeft: !!r.ledLeft,
               ledRight: !!r.ledRight,
@@ -781,7 +1021,6 @@
           }
         }
 
-        // Remove robots that disappeared from this peer
         for (const [key, r] of this.remoteRobots.entries()) {
           if (r.peerId === msg.peerId && !activeKeys.has(key)) {
             this.remoteRobots.delete(key);
@@ -809,28 +1048,51 @@
     }
 
     /**
-     * Smoothly interpolate remote robot poses at 60 FPS for jitter-free combat.
+     * Silky-smooth 60 FPS dead-reckoning + exponential interpolation for remote robots.
+     * Eliminates stutter/rubber-banding even over Wi-Fi!
      */
     stepInterpolation(dt) {
       if (!this.inArena || this.remoteRobots.size === 0) return;
-      const alpha = Math.min(1, dt * 18);
+      const now = performance.now();
+      const alphaPos = 1 - Math.exp(-22 * dt);
+      const alphaAng = 1 - Math.exp(-20 * dt);
+
+      const wrapAngle = (a) => {
+        while (a > Math.PI) a -= Math.PI * 2;
+        while (a < -Math.PI) a += Math.PI * 2;
+        return a;
+      };
+
       for (const r of this.remoteRobots.values()) {
         if (!r.target || !r.physics) continue;
         const p = r.physics;
         const t = r.target;
-        const distSq = (t.x - p.x) ** 2 + (t.z - p.z) ** 2;
-        if (distSq > 0.16) {
-          // Teleport/reset -> snap immediately
-          p.x = t.x;
-          p.z = t.z;
-          p.theta = t.theta;
+
+        // Extrapolate smoothly using remote robot's velocity (clamped to 120ms to prevent overshoot)
+        const ageSec = Math.min(0.12, Math.max(0, (now - (t.rxTime || now)) * 0.001));
+        const predX = Math.max(-0.96, Math.min(0.96, t.x + (t.vx || 0) * ageSec));
+        const predZ = Math.max(-0.96, Math.min(0.96, t.z + (t.vz || 0) * ageSec));
+        const predY = Math.max(0, (t.y || 0) + (t.vy || 0) * ageSec - 0.5 * 9.81 * ageSec * ageSec);
+        const predTheta = t.theta + (t.omega || 0) * ageSec;
+
+        const distSq = (predX - p.x) ** 2 + (predZ - p.z) ** 2;
+        if (distSq > 0.25) {
+          // Teleport / Reset Pos -> snap cleanly
+          p.x = predX;
+          p.y = predY;
+          p.z = predZ;
+          p.theta = predTheta;
+          p.pitch = t.pitch || 0;
+          p.roll = t.roll || 0;
         } else {
-          p.x += (t.x - p.x) * alpha;
-          p.z += (t.z - p.z) * alpha;
-          let dTheta = t.theta - p.theta;
-          while (dTheta > Math.PI) dTheta -= Math.PI * 2;
-          while (dTheta < -Math.PI) dTheta += Math.PI * 2;
-          p.theta += dTheta * alpha;
+          p.x += (predX - p.x) * alphaPos;
+          p.y += (predY - (p.y || 0)) * alphaPos;
+          p.z += (predZ - p.z) * alphaPos;
+          p.theta += wrapAngle(predTheta - p.theta) * alphaAng;
+          p.pitch += wrapAngle((t.pitch || 0) - (p.pitch || 0)) * alphaAng;
+          p.roll += wrapAngle((t.roll || 0) - (p.roll || 0)) * alphaAng;
+          p.wheelAngleL += ((t.wheelAngleL || 0) - (p.wheelAngleL || 0)) * alphaPos;
+          p.wheelAngleR += ((t.wheelAngleR || 0) - (p.wheelAngleR || 0)) * alphaPos;
         }
       }
     }
@@ -850,6 +1112,7 @@
       for (const [pid, info] of this.discoveredPeers.entries()) {
         if (now - info.lastSeen > 7000) {
           this.discoveredPeers.delete(pid);
+          this._closeRtcPeer(pid);
           this._removePeerRobots(pid);
           changed = true;
         }
@@ -873,6 +1136,7 @@
       return {
         inArena: this.inArena,
         brokerConnected: this.brokerConnected,
+        p2pCount: this._getOpenP2PCount(),
         customRoom: this.customRoom,
         playerName: this.playerName,
         playerColor: this.playerColor,

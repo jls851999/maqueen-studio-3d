@@ -111,7 +111,14 @@
       this.wheelAngleL = 0;
       this.wheelAngleR = 0;
 
-      // Dynamic battery sag & chassis weight transfer / suspension tilt
+      // 3D vertical gravity & flip state
+      this.y = 0;
+      this.vy = 0;
+      this.grounded = true;
+      this.flipped = false;
+      this.groundNormal = { x: 0, y: 1, z: 0 };
+
+      // Dynamic battery sag & chassis weight transfer / suspension tilt / wheelie
       this.effectiveVoltage = this.params.batteryVoltage;
       this.lastAFwd = 0;
       this.lastALat = 0;
@@ -139,6 +146,78 @@
       this.accumulator = 0;
       this.colliding = false;
       this.slipMagnitude = 0;
+    }
+
+    /**
+     * Apply a real-time combat knockback / flip impulse (e.g. from a LAN opponent ramming us).
+     */
+    applyExternalImpulse(ix, iy, iz, dPitchVel, dRollVel) {
+      this.vx += ix || 0;
+      this.vz += iz || 0;
+      this.vy += iy || 0;
+      if (iy > 0.05) this.grounded = false;
+      this.pitchVel += dPitchVel || 0;
+      this.rollVel += dRollVel || 0;
+      this.colliding = true;
+    }
+
+    /**
+     * Sample the 3D drivable surface height & normal at world (x, z) across all ramps & prisms.
+     */
+    sampleSurfaceHeight(x, z, obstacles) {
+      let bestH = 0;
+      let bestNx = 0, bestNy = 1, bestNz = 0;
+      if (!obstacles || !obstacles.length) {
+        return { height: 0, nx: 0, ny: 1, nz: 0 };
+      }
+      for (let i = 0; i < obstacles.length; i++) {
+        const obs = obstacles[i];
+        if (obs.type !== 'ramp' && obs.type !== 'prism') continue;
+        const rot = obs.rot || 0;
+        const cosR = Math.cos(-rot);
+        const sinR = Math.sin(-rot);
+        const relX = x - obs.x;
+        const relZ = z - obs.z;
+        const lx = relX * cosR - relZ * sinR;
+        const lz = relX * sinR + relZ * cosR;
+
+        const hx = (obs.w || 0.22) * 0.5;
+        const hz = (obs.d || 0.28) * 0.5;
+        const h = obs.h || 0.055;
+        if (Math.abs(lx) > hx + 0.025 || Math.abs(lz) > hz + 0.025) continue;
+
+        const clampedZ = Math.max(-hz, Math.min(hz, lz));
+        let surfH = 0;
+        let lnx = 0, lny = 1, lnz = 0;
+
+        if (obs.type === 'ramp') {
+          // Slopes linearly from 0 at lz = -hz up to h at lz = +hz
+          const u = (clampedZ + hz) / (2 * hz);
+          surfH = u * h;
+          const slope = h / (2 * hz);
+          const invLen = 1 / Math.hypot(1, slope);
+          lny = invLen;
+          lnz = -slope * invLen;
+        } else {
+          // Symmetric triangular prism: 0 at -hz -> h at 0 -> 0 at +hz
+          const u = 1 - Math.abs(clampedZ) / hz;
+          surfH = Math.max(0, u * h);
+          const slope = h / hz;
+          const invLen = 1 / Math.hypot(1, slope);
+          lny = invLen;
+          lnz = (clampedZ <= 0 ? -slope : slope) * invLen;
+        }
+
+        if (surfH > bestH) {
+          bestH = surfH;
+          const cosW = Math.cos(rot);
+          const sinW = Math.sin(rot);
+          bestNx = lnx * cosW - lnz * sinW;
+          bestNy = lny;
+          bestNz = lnx * sinW + lnz * cosW;
+        }
+      }
+      return { height: bestH, nx: bestNx, ny: bestNy, nz: bestNz };
     }
 
     /**
@@ -488,41 +567,92 @@
       const surfaceYawNoise = floorRipple * 0.0012 * Math.min(1.5, speedAbs / 0.14);
       const surfaceLatNoise = Math.sin(this.x * 29.0 - this.z * 53.0) * 0.015 * Math.min(1.4, speedAbs / 0.16);
 
-      // Yaw torque around vertical axis (+ = left turn)
-      const torqueDrive = (fR - fL) * halfTrack;
-      // Low passive caster yaw damping so rotational momentum causes realistic overshoot & fishtailing
-      const torqueDamp = -this.omega * 0.00038 - Math.tanh(this.omega * 8) * 0.00032;
-      // Oversteer kick when lateral sliding with front caster ahead of drive axle
-      const casterAlignTorque = vLeft * Math.abs(vFwd) * 0.0095;
-      const netTorque = torqueDrive + torqueDamp + casterAlignTorque + surfaceYawNoise;
+      // 6b. 3D Terrain surface & gravity coupling (ramps, prisms, airborne, flipped)
+      const tractionScale = this.grounded ? (this.flipped ? 0.08 : 1.0) : 0.0;
+      const gn = this.groundNormal;
+      const slopeAccelWorldX = this.grounded ? g * gn.x : 0;
+      const slopeAccelWorldZ = this.grounded ? g * gn.z : 0;
+      const slopeAccelFwd = slopeAccelWorldX * s + slopeAccelWorldZ * c;
+      const slopeAccelLeft = slopeAccelWorldX * c - slopeAccelWorldZ * s;
 
-      // 7. Integrate accelerations in body frame (including centripetal coupling!)
-      const aFwd = fFwd / p.mass + this.omega * vLeft;
-      const aLeft = (fLeft + surfaceLatNoise) / p.mass - this.omega * vFwd;
+      // Yaw torque around vertical axis (+ = left turn)
+      const torqueDrive = (fR - fL) * halfTrack * tractionScale;
+      // Low passive caster yaw damping so rotational momentum causes realistic overshoot & fishtailing
+      const torqueDamp = -this.omega * (this.grounded ? 0.00038 : 0.00012) - Math.tanh(this.omega * 8) * 0.00032 * tractionScale;
+      // Oversteer kick when lateral sliding with front caster ahead of drive axle
+      const casterAlignTorque = vLeft * Math.abs(vFwd) * 0.0095 * tractionScale;
+      const netTorque = torqueDrive + torqueDamp + casterAlignTorque + surfaceYawNoise * tractionScale;
+
+      // 7. Integrate accelerations in body frame (including centripetal + slope gravity!)
+      const aFwd = (fFwd * tractionScale) / p.mass + slopeAccelFwd + this.omega * vLeft;
+      const aLeft = ((fLeft + surfaceLatNoise) * tractionScale) / p.mass + slopeAccelLeft - this.omega * vFwd;
       const alphaYaw = netTorque / this.Iz;
 
       this.lastAFwd = aFwd;
       this.lastALat = aLatCentrip;
 
-      // Damped chassis visual pitch (squat/dive) & roll (corner lean)
-      const targetPitch = Math.max(-0.09, Math.min(0.09, -aFwd * 0.032));
-      const targetRoll = Math.max(-0.11, Math.min(0.11, aLatCentrip * 0.042));
-      const suspK = 140;
-      const suspC = 14;
-      this.pitchVel += ((targetPitch - this.pitch) * suspK - this.pitchVel * suspC) * dt;
-      this.rollVel += ((targetRoll - this.roll) * suspK - this.rollVel * suspC) * dt;
+      // 7b. Real Pitch / Roll Dynamics: Wheelies (micro:bit lifts up on fast accel/reverse!),
+      //     terrain slope tilt, airborne rotation, and full combat flipping!
+      const prevFlipped = this.flipped;
+      if (Math.abs(this.roll) > 1.25 || Math.abs(this.pitch) > 1.25) {
+        this.flipped = true;
+      } else if (Math.abs(this.roll) < 0.95 && Math.abs(this.pitch) < 0.95) {
+        this.flipped = false;
+      }
+
+      // Compute terrain slope angles in robot local frame
+      const nFwd = gn.x * s + gn.z * c;
+      const nLeft = gn.x * c - gn.z * s;
+      // Climbing uphill -> normal tilts backward (nFwd < 0) -> nose pitches UP (negative pitch)
+      const slopePitch = this.grounded ? Math.atan2(nFwd, Math.max(0.1, gn.y)) : 0;
+      const slopeRoll = this.grounded ? Math.atan2(-nLeft, Math.max(0.1, gn.y)) : 0;
+
+      if (this.flipped) {
+        // Settled upside-down or on side: gravity pulls toward nearest inverted rest (±PI)
+        const targetFlipRoll = Math.abs(this.roll) >= Math.abs(this.pitch)
+          ? (this.roll >= 0 ? Math.PI : -Math.PI)
+          : 0;
+        const targetFlipPitch = Math.abs(this.pitch) > Math.abs(this.roll)
+          ? (this.pitch >= 0 ? Math.PI : -Math.PI)
+          : 0;
+        // Rapid motor reversal rocks the flipped robot slightly
+        const rockTorque = ((this.cmdLeft + this.cmdRight) / 510) * 2.4;
+        this.pitchVel += ((targetFlipPitch - this.pitch) * 32 - this.pitchVel * 4.5 + rockTorque) * dt;
+        this.rollVel += ((targetFlipRoll - this.roll) * 32 - this.rollVel * 4.5) * dt;
+      } else if (this.grounded) {
+        // Real Maqueen wheelie & nose-dive: tall micro:bit + rear drive axle lifts visibly on sudden accel/reverse!
+        const wheeliePitch = Math.max(-0.52, Math.min(0.42, -aFwd * 0.24));
+        const cornerRoll = Math.max(-0.34, Math.min(0.34, aLatCentrip * 0.13));
+        const targetPitch = slopePitch + wheeliePitch;
+        const targetRoll = slopeRoll + cornerRoll;
+        const suspK = 78;
+        const suspC = 8.8;
+        this.pitchVel += ((targetPitch - this.pitch) * suspK - this.pitchVel * suspC) * dt;
+        this.rollVel += ((targetRoll - this.roll) * suspK - this.rollVel * suspC) * dt;
+      } else {
+        // Airborne: gentle aerodynamic damping so flips and jumps look natural
+        this.pitchVel *= Math.exp(-1.2 * dt);
+        this.rollVel *= Math.exp(-1.2 * dt);
+      }
+
       this.pitch += this.pitchVel * dt;
       this.roll += this.rollVel * dt;
+      // Keep angles bounded in [-PI, PI]
+      if (this.pitch > Math.PI) this.pitch -= 2 * Math.PI;
+      if (this.pitch < -Math.PI) this.pitch += 2 * Math.PI;
+      if (this.roll > Math.PI) this.roll -= 2 * Math.PI;
+      if (this.roll < -Math.PI) this.roll += 2 * Math.PI;
 
       const newVFwd = vFwd + aFwd * dt;
       const newVLeft = vLeft + aLeft * dt;
       this.omega += alphaYaw * dt;
 
-      // Clamp micro-jitter near zero when stopped
+      // Clamp micro-jitter near zero when stopped on flat ground
       const stoppedCmd = Math.abs(this.cmdLeft) < p.pwmDeadzone && Math.abs(this.cmdRight) < p.pwmDeadzone;
       let finalVFwd = newVFwd;
       let finalVLeft = newVLeft;
-      if (stoppedCmd && Math.abs(finalVFwd) < 0.003 && Math.abs(finalVLeft) < 0.003 && Math.abs(this.omega) < 0.02) {
+      if (this.grounded && Math.abs(slopeAccelFwd) < 0.05 && stoppedCmd &&
+          Math.abs(finalVFwd) < 0.003 && Math.abs(finalVLeft) < 0.003 && Math.abs(this.omega) < 0.02) {
         finalVFwd = 0;
         finalVLeft = 0;
         this.omega = 0;
@@ -534,7 +664,6 @@
 
       // Update heading & world velocity
       this.theta += this.omega * dt;
-      // Wrap theta to [-PI, PI]
       if (this.theta > Math.PI) this.theta -= 2 * Math.PI;
       if (this.theta < -Math.PI) this.theta += 2 * Math.PI;
 
@@ -543,8 +672,47 @@
       this.vx = finalVFwd * s2 + finalVLeft * c2;
       this.vz = finalVFwd * c2 - finalVLeft * s2;
 
+      const prevSurfH = this.sampleSurfaceHeight(this.x, this.z, obstacles).height;
       this.x += this.vx * dt;
       this.z += this.vz * dt;
+
+      // 7c. Real Vertical Gravity & Ramp/Prism Jumping
+      const surf = this.sampleSurfaceHeight(this.x, this.z, obstacles);
+      this.groundNormal = { x: surf.nx, y: surf.ny, z: surf.nz };
+
+      // When riding up a ramp, impart vertical velocity matching the climb so going fast over the crest launches!
+      if (this.grounded && surf.height > prevSurfH + 1e-5) {
+        const climbVy = (surf.height - prevSurfH) / dt;
+        this.vy = Math.max(this.vy, Math.min(2.2, climbVy));
+      }
+
+      this.vy -= g * dt;
+      this.y += this.vy * dt;
+
+      // Slight CoM vertical lift during an aggressive wheelie (makes the nose-lift super tangible!)
+      const wheelieLiftY = (!this.flipped && this.grounded && this.pitch < -0.06)
+        ? Math.min(0.014, (-this.pitch - 0.06) * 0.032)
+        : 0;
+      const floorY = surf.height + wheelieLiftY;
+
+      if (this.y <= floorY + 0.0012) {
+        if (!this.grounded && this.vy < -0.35) {
+          // Real bouncy landing from jump / flip!
+          this.vy = -this.vy * 0.24;
+          this.y = floorY + 0.0015;
+          this.pitchVel += (Math.random() - 0.5) * 1.2;
+        } else {
+          this.y = floorY;
+          this.vy = 0;
+          this.grounded = true;
+        }
+      } else {
+        this.grounded = false;
+      }
+
+      if (prevFlipped !== this.flipped && this.flipped) {
+        this.vy = Math.max(this.vy, 0.22);
+      }
 
       // Visual wheel rotation
       this.wheelAngleL += this.wheelOmegaL * dt;
@@ -568,6 +736,40 @@
 
       for (let i = 0; i < obstacles.length; i++) {
         const obs = obstacles[i];
+
+        // 3D Prisms are drivable from both sloped faces!
+        if (obs.type === 'prism') continue;
+
+        // 3D Ramps are drivable from the slope side; only the steep back vertical wall blocks when low
+        if (obs.type === 'ramp') {
+          const rot = obs.rot || 0;
+          const cosR = Math.cos(-rot);
+          const sinR = Math.sin(-rot);
+          const relX = this.x - obs.x;
+          const relZ = this.z - obs.z;
+          const lx = relX * cosR - relZ * sinR;
+          const lz = relX * sinR + relZ * cosR;
+          const hx = (obs.w || 0.22) * 0.5;
+          const hz = (obs.d || 0.28) * 0.5;
+          const h = obs.h || 0.055;
+          if (Math.abs(lx) < hx + robotRadius * 0.6 && lz > hz - 0.01 && lz < hz + robotRadius && this.y < h - 0.018) {
+            const pen = (hz + robotRadius) - lz;
+            const cosW = Math.cos(rot);
+            const sinW = Math.sin(rot);
+            const nx = -sinW;
+            const nz = cosW;
+            this.x += nx * pen;
+            this.z += nz * pen;
+            const vn = this.vx * nx + this.vz * nz;
+            if (vn < 0) {
+              this.vx -= 1.2 * vn * nx;
+              this.vz -= 1.2 * vn * nz;
+            }
+            this.colliding = true;
+          }
+          continue;
+        }
+
         if (obs.type === 'cylinder' || obs.type === 'cone') {
           const r = (obs.radius || obs.w * 0.5) + robotRadius;
           const dx = this.x - obs.x;
@@ -615,7 +817,6 @@
               lnz = dz / dist;
               pen = robotRadius - dist;
             } else {
-              // Center inside box: push out nearest edge
               const px = hx - Math.abs(lx);
               const pz = hz - Math.abs(lz);
               if (px < pz) {
@@ -626,7 +827,6 @@
                 pen = pz + robotRadius;
               }
             }
-            // Rotate normal back to world
             const cosW = Math.cos(rot);
             const sinW = Math.sin(rot);
             const nx = lnx * cosW - lnz * sinW;
@@ -648,19 +848,39 @@
 
     /**
      * Resolve rigid-body collisions between all local robots and against remote networked robots.
-     * Includes mass-weighted separation, restitution impulse (push/bump), and glancing spin torque.
+     * Includes mass-weighted pushback, vertical pop, and tipping torque so fast rams can FLIP an opponent!
+     * Returns an array of LAN combat hit impulses to forward to remote peers.
      */
     static resolveRobotCollisions(localRobots, remoteRobots = []) {
       const R = 0.044;
       const minDist = R * 2;
       const minDistSq = minDist * minDist;
-      const restitution = 0.34;
+      const restitution = 0.44;
+      const lanHits = [];
+
+      const applyTipTorque = (target, nx, nz, impactSpeed) => {
+        if (impactSpeed < 0.08) return { dPitch: 0, dRoll: 0, popY: 0 };
+        const s = Math.sin(target.theta || 0);
+        const c = Math.cos(target.theta || 0);
+        // Hit vector in target's local frame (nFwd along +Z, nLeft along +X)
+        const nFwd = nx * s + nz * c;
+        const nLeft = nx * c - nz * s;
+        // High-speed ram pops target up and tips it away from the hit direction!
+        const intensity = Math.min(2.2, (impactSpeed - 0.05) * 5.8);
+        const dPitch = nFwd * intensity * 11.5;
+        const dRoll = -nLeft * intensity * 14.5;
+        const popY = Math.min(1.5, intensity * 0.65);
+        return { dPitch, dRoll, popY };
+      };
 
       // 1. Local <-> Local robot pairs
       for (let i = 0; i < localRobots.length; i++) {
         const a = localRobots[i];
         for (let j = i + 1; j < localRobots.length; j++) {
           const b = localRobots[j];
+          // Skip if one robot jumped cleanly over the other
+          if (Math.abs((a.y || 0) - (b.y || 0)) > 0.065) continue;
+
           let dx = b.x - a.x;
           let dz = b.z - a.z;
           let distSq = dx * dx + dz * dz;
@@ -680,34 +900,39 @@
           const invMB = 1 / Math.max(0.05, b.params.mass);
           const invSum = invMA + invMB;
 
-          // Separate overlap proportionally to inverse mass
           a.x -= nx * pen * (invMA / invSum);
           a.z -= nz * pen * (invMA / invSum);
           b.x += nx * pen * (invMB / invSum);
           b.z += nz * pen * (invMB / invSum);
 
-          // Relative velocity along normal
           const rvx = b.vx - a.vx;
           const rvz = b.vz - a.vz;
           const vn = rvx * nx + rvz * nz;
 
           if (vn < 0) {
+            const impactSpeed = -vn;
             const jImp = -(1 + restitution) * vn / invSum;
             a.vx -= jImp * invMA * nx;
             a.vz -= jImp * invMA * nz;
             b.vx += jImp * invMB * nx;
             b.vz += jImp * invMB * nz;
 
-            // Glancing spin torque when hit off-center relative to heading
             const tx = -nz;
             const tz = nx;
             const vt = rvx * tx + rvz * tz;
-            const spinKick = Math.max(-4.5, Math.min(4.5, vt * 12.0));
+            const spinKick = Math.max(-5.5, Math.min(5.5, vt * 14.0));
             a.omega -= spinKick * (invMA / invSum);
             b.omega += spinKick * (invMB / invSum);
+
+            // Real combat pop & flip torque (faster rammer tips the slower/broadside target!)
+            const speedA = Math.hypot(a.vx, a.vz);
+            const speedB = Math.hypot(b.vx, b.vz);
+            const tipB = applyTipTorque(b, nx, nz, impactSpeed * (speedA >= speedB ? 1.25 : 0.65));
+            const tipA = applyTipTorque(a, -nx, -nz, impactSpeed * (speedB >= speedA ? 1.25 : 0.65));
+            b.applyExternalImpulse(0, tipB.popY, 0, tipB.dPitch, tipB.dRoll);
+            a.applyExternalImpulse(0, tipA.popY, 0, tipA.dPitch, tipA.dRoll);
           }
 
-          // Clamp to arena walls
           const limA = a.params.arenaHalfSize - R;
           const limB = b.params.arenaHalfSize - R;
           a.x = Math.max(-limA, Math.min(limA, a.x));
@@ -720,13 +945,15 @@
         }
       }
 
-      // 2. Local <-> Remote (multiplayer) robots
-      if (!remoteRobots || !remoteRobots.length) return;
+      // 2. Local <-> Remote (LAN multiplayer) robots
+      if (!remoteRobots || !remoteRobots.length) return lanHits;
       for (let i = 0; i < localRobots.length; i++) {
         const a = localRobots[i];
         const invMA = 1 / Math.max(0.05, a.params.mass);
         for (let j = 0; j < remoteRobots.length; j++) {
           const r = remoteRobots[j];
+          if (Math.abs((a.y || 0) - (r.y || 0)) > 0.065) continue;
+
           let dx = r.x - a.x;
           let dz = r.z - a.z;
           let distSq = dx * dx + dz * dz;
@@ -741,19 +968,36 @@
           const invMR = 1 / Math.max(0.05, r.mass || 0.1275);
           const invSum = invMA + invMR;
 
-          // Push local robot back out of remote robot
-          a.x -= nx * pen * 0.75;
-          a.z -= nz * pen * 0.75;
+          a.x -= nx * pen * 0.72;
+          a.z -= nz * pen * 0.72;
 
           const rvx = (r.vx || 0) - a.vx;
           const rvz = (r.vz || 0) - a.vz;
           const vn = rvx * nx + rvz * nz;
           if (vn < 0) {
+            const impactSpeed = -vn;
             const jImp = -(1 + restitution) * vn / invSum;
             a.vx -= jImp * invMA * nx;
             a.vz -= jImp * invMA * nz;
             const vt = rvx * (-nz) + rvz * nx;
-            a.omega -= Math.max(-4.5, Math.min(4.5, vt * 12.0)) * (invMA / invSum);
+            a.omega -= Math.max(-5.5, Math.min(5.5, vt * 14.0)) * (invMA / invSum);
+
+            const tipA = applyTipTorque(a, -nx, -nz, impactSpeed * 0.85);
+            a.applyExternalImpulse(0, tipA.popY, 0, tipA.dPitch, tipA.dRoll);
+
+            // Compute knockback & flip impulse to send to the remote peer!
+            const tipR = applyTipTorque(r, nx, nz, impactSpeed * 1.2);
+            if (r._peerId && impactSpeed > 0.06) {
+              lanHits.push({
+                targetPeerId: r._peerId,
+                targetBoardId: r._boardId,
+                ix: jImp * invMR * nx,
+                iy: tipR.popY,
+                iz: jImp * invMR * nz,
+                dPitch: tipR.dPitch,
+                dRoll: tipR.dRoll
+              });
+            }
           }
 
           const limA = a.params.arenaHalfSize - R;
@@ -762,6 +1006,7 @@
           a.colliding = true;
         }
       }
+      return lanHits;
     }
   }
 

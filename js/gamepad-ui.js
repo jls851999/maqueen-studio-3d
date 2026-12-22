@@ -109,14 +109,14 @@
               <button type="button" class="gp-cbtn gp-cbtn-red" data-btn="C" id="gp-btn-red" title="Bouton Rouge C (P13) — Haut (△/Y/X) · Touche 1">
                 <span>C</span><small>P13</small>
               </button>
-              <button type="button" class="gp-cbtn gp-cbtn-green" data-btn="D" id="gp-btn-green" title="Bouton Vert D (P14) — Droite (○/B/A) · Touche 2">
+              <button type="button" class="gp-cbtn gp-cbtn-yellow" data-btn="F" id="gp-btn-yellow" title="Bouton Jaune F (P16) — Droite (○/B/A) · Touche 4">
+                <span>F</span><small>P16</small>
+              </button>
+              <button type="button" class="gp-cbtn gp-cbtn-green" data-btn="D" id="gp-btn-green" title="Bouton Vert D (P14) — Bas (✕/A/B) · Touche 2">
                 <span>D</span><small>P14</small>
               </button>
-              <button type="button" class="gp-cbtn gp-cbtn-blue" data-btn="E" id="gp-btn-blue" title="Bouton Bleu E (P15) — Bas (✕/A/B) · Touche 3">
+              <button type="button" class="gp-cbtn gp-cbtn-blue" data-btn="E" id="gp-btn-blue" title="Bouton Bleu E (P15) — Gauche (□/X/Y) · Touche 3">
                 <span>E</span><small>P15</small>
-              </button>
-              <button type="button" class="gp-cbtn gp-cbtn-yellow" data-btn="F" id="gp-btn-yellow" title="Bouton Jaune F (P16) — Gauche (□/X/Y) · Touche 4">
-                <span>F</span><small>P16</small>
               </button>
             </div>
           </div>
@@ -475,10 +475,10 @@
             }
 
             if (pad.buttons.length >= 6) {
-              this._setButtonState('C', !!pad.buttons[3]?.pressed, targetBoard);
-              this._setButtonState('D', !!pad.buttons[1]?.pressed, targetBoard);
-              this._setButtonState('E', !!pad.buttons[0]?.pressed, targetBoard);
-              this._setButtonState('F', !!pad.buttons[2]?.pressed, targetBoard);
+              this._setButtonState('C', !!pad.buttons[3]?.pressed, targetBoard); // Top = Red
+              this._setButtonState('F', !!pad.buttons[1]?.pressed, targetBoard); // Right = Yellow
+              this._setButtonState('D', !!pad.buttons[0]?.pressed, targetBoard); // Bottom = Green
+              this._setButtonState('E', !!pad.buttons[2]?.pressed, targetBoard); // Left = Blue
               const trigL = !!pad.buttons[4]?.pressed || !!pad.buttons[6]?.pressed || (pad.buttons[6]?.value > 0.25);
               const trigR = !!pad.buttons[5]?.pressed || !!pad.buttons[7]?.pressed || (pad.buttons[7]?.value > 0.25);
               this._setButtonState('A', trigL, targetBoard);

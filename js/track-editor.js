@@ -336,6 +336,10 @@
         obs = { id, type: 'cone', x, z, radius: 0.048, h: 0.12, color: '#f97316' };
       } else if (type === 'cylinder') {
         obs = { id, type: 'cylinder', x, z, radius: 0.055, h: 0.11, color: '#eab308' };
+      } else if (type === 'ramp') {
+        obs = { id, type: 'ramp', x, z, w: 0.24, d: 0.34, h: 0.050, rot: 0, color: '#06b6d4' };
+      } else if (type === 'prism') {
+        obs = { id, type: 'prism', x, z, w: 0.24, d: 0.38, h: 0.042, rot: 0, color: '#8b5cf6' };
       } else {
         obs = { id, type: 'box', x, z, w: 0.10, d: 0.10, h: 0.10, rot: 0, color: '#ea580c' };
       }
