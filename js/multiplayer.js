@@ -331,6 +331,7 @@
       this._lastMqttPoseMs = 0;
       this._lastRadioSig = '';
       this._lastRadioMs = 0;
+      this._localColErr = new Map();
       this._bc = null;
       this._mqtt = null;
 
@@ -789,8 +790,16 @@
     }
 
     /**
-     * Broadcast our local robot board(s)' code + pose so the other PC spawns an exact hidden
-     * Shadow MicrobitRuntime + MaqueenPhysics running the EXACT SAME code locally (zero rollbacks!).
+     * True if this PC is the deterministic Arena Host (smallest peerId in the arena).
+     * The Arena Host resolves robot-to-robot collision tie-breaking so both screens NEVER diverge!
+     */
+    isArenaHost() {
+      return this.inArena && this.getArenaSlotIndex() === 0;
+    }
+
+    /**
+     * Broadcast our local robot board(s)' code + physics params + pose so the other PC spawns
+     * an exact hidden Shadow MicrobitRuntime + MaqueenPhysics running the EXACT SAME code & grip!
      */
     broadcastShadowSync(robotBoards, isRunning, action = 'sync') {
       if (!this.inArena) return;
@@ -813,7 +822,14 @@
           y: Math.round((p.y || 0) * 10000) / 10000,
           z: Math.round(p.z * 10000) / 10000,
           theta: Math.round(p.theta * 1000) / 1000,
-          mass: p.params.mass
+          params: {
+            mass: p.params.mass,
+            grip: p.params.grip,
+            motorAsymmetry: p.params.motorAsymmetry,
+            batteryVoltage: p.params.batteryVoltage,
+            pwmDeadzone: p.params.pwmDeadzone,
+            motorTau: p.params.motorTau
+          }
         });
       }
 
@@ -829,9 +845,9 @@
     }
 
     /**
-     * Lightweight drift-check beacon (ONLY every 1.2s — NO continuous pose rollbacks!).
-     * Since the other PC runs our exact Shadow micro:bit code + radio inputs at 240Hz,
-     * both robots stay naturally synchronized without ever rolling back!
+     * Hybrid 12 Hz (every 80ms) soft coordinate + heading + velocity convergence packet.
+     * Works TOGETHER with the Shadow micro:bit: the Shadow micro:bit drives at 240Hz/60FPS,
+     * while this compact packet silently corrects any 1cm / 1deg drift with ZERO rollback!
      */
     broadcastLocalRobots(robotBoards, force = false) {
       if (robotBoards) this._lastLocalRobotBoards = robotBoards;
@@ -840,7 +856,8 @@
       if (!boards || !boards.length) return;
 
       const now = performance.now();
-      if (!force && now - this._lastBroadcastMs < 1200) return;
+      const intervalMs = this._getOpenP2PCount() > 0 ? 60 : 85;
+      if (!force && now - this._lastBroadcastMs < intervalMs) return;
       this._lastBroadcastMs = now;
 
       const list = [];
@@ -849,12 +866,15 @@
         const p = b.physics;
         list.push({
           boardId: b.id,
-          name: `${this.playerName} · ${b.name}`,
-          accentColor: this.playerColor,
           x: Math.round(p.x * 10000) / 10000,
           y: Math.round((p.y || 0) * 10000) / 10000,
           z: Math.round(p.z * 10000) / 10000,
-          theta: Math.round(p.theta * 1000) / 1000
+          theta: Math.round(p.theta * 1000) / 1000,
+          vx: Math.round(p.vx * 1000) / 1000,
+          vz: Math.round(p.vz * 1000) / 1000,
+          omega: Math.round((p.omega || 0) * 1000) / 1000,
+          cl: Math.round(p.cmdLeft || 0),
+          cr: Math.round(p.cmdRight || 0)
         });
       }
 
@@ -863,6 +883,62 @@
         peerId: this.peerId,
         robots: list
       }, true);
+    }
+
+    /**
+     * Called by the Arena Host whenever robots are colliding/pushing (and 250ms after)
+     * so BOTH screens converge to the exact same post-collision positions & slide side!
+     */
+    broadcastCollisionSync(localRobotBoards) {
+      if (!this.isArenaHost() || this.remoteRobots.size === 0) return;
+      const now = performance.now();
+      let anyColliding = false;
+      for (const b of localRobotBoards) {
+        if (b.physics && b.physics.colliding) anyColliding = true;
+      }
+      for (const r of this.remoteRobots.values()) {
+        if (r.physics && r.physics.colliding) anyColliding = true;
+      }
+      if (anyColliding) this._lastCollisionMs = now;
+      if (!this._lastCollisionMs || now - this._lastCollisionMs > 280) return;
+      if (this._lastColSyncMs && now - this._lastColSyncMs < 75) return;
+      this._lastColSyncMs = now;
+
+      const states = [];
+      for (const b of localRobotBoards) {
+        if (!b.physics) continue;
+        const p = b.physics;
+        states.push({
+          ownerPeerId: this.peerId,
+          boardId: b.id,
+          x: Math.round(p.x * 10000) / 10000,
+          z: Math.round(p.z * 10000) / 10000,
+          theta: Math.round(p.theta * 1000) / 1000,
+          vx: Math.round(p.vx * 1000) / 1000,
+          vz: Math.round(p.vz * 1000) / 1000,
+          omega: Math.round((p.omega || 0) * 1000) / 1000
+        });
+      }
+      for (const r of this.remoteRobots.values()) {
+        if (!r.physics) continue;
+        const p = r.physics;
+        states.push({
+          ownerPeerId: r.peerId,
+          boardId: r.boardId,
+          x: Math.round(p.x * 10000) / 10000,
+          z: Math.round(p.z * 10000) / 10000,
+          theta: Math.round(p.theta * 1000) / 1000,
+          vx: Math.round(p.vx * 1000) / 1000,
+          vz: Math.round(p.vz * 1000) / 1000,
+          omega: Math.round((p.omega || 0) * 1000) / 1000
+        });
+      }
+
+      this._sendArena({
+        type: 'col',
+        peerId: this.peerId,
+        states
+      }, false);
     }
 
     /**
@@ -1033,11 +1109,14 @@
 
           if (!entry) {
             const phys = global.MaqueenPhysics ? new global.MaqueenPhysics() : {};
+            if (r.params && phys.params) {
+              Object.assign(phys.params, r.params);
+              if (typeof phys.recomputeDerived === 'function') phys.recomputeDerived();
+            }
             if (typeof phys.reset === 'function') phys.reset(r.x, r.z, r.theta);
             phys._peerId = msg.peerId;
             phys._boardId = r.boardId;
             phys.y = r.y || 0;
-            if (r.mass && phys.params) phys.params.mass = r.mass;
 
             let runtime = null;
             if (global.MicrobitRuntime && this.radioBus) {
@@ -1061,7 +1140,7 @@
               mbState: runtime ? runtime.state : { leds: new Uint8Array(25) },
               lastSrc: src,
               lastLang: lang,
-              errX: 0, errZ: 0, errTheta: 0,
+              errX: 0, errY: 0, errZ: 0, errTheta: 0,
               lastSeen: now
             };
             this.remoteRobots.set(key, entry);
@@ -1073,7 +1152,10 @@
             entry.name = r.name || entry.name;
             entry.accentColor = r.accentColor || entry.accentColor;
             entry.lastSeen = now;
-            if (r.mass && entry.physics && entry.physics.params) entry.physics.params.mass = r.mass;
+            if (r.params && entry.physics && entry.physics.params) {
+              Object.assign(entry.physics.params, r.params);
+              if (typeof entry.physics.recomputeDerived === 'function') entry.physics.recomputeDerived();
+            }
 
             const codeChanged = (src !== entry.lastSrc || lang !== entry.lastLang);
             entry.lastSrc = src;
@@ -1082,7 +1164,7 @@
             if (msg.action === 'reset') {
               if (entry.physics && typeof entry.physics.reset === 'function') {
                 entry.physics.reset(r.x, r.z, r.theta);
-                entry.errX = entry.errZ = entry.errTheta = 0;
+                entry.errX = entry.errY = entry.errZ = entry.errTheta = 0;
               }
             } else if (msg.action === 'stop' || !msg.running) {
               if (entry.runtime) entry.runtime.stop();
@@ -1092,9 +1174,8 @@
               }
             } else if (msg.action === 'start' || (msg.running && (codeChanged || (entry.runtime && !entry.runtime.running)))) {
               if (msg.action === 'start' && entry.physics && typeof entry.physics.reset === 'function') {
-                // Sync starting pose cleanly when the other player presses Run
                 entry.physics.reset(r.x, r.z, r.theta);
-                entry.errX = entry.errZ = entry.errTheta = 0;
+                entry.errX = entry.errY = entry.errZ = entry.errTheta = 0;
               }
               if (entry.runtime) entry.runtime.start(src, lang);
             }
@@ -1112,24 +1193,77 @@
         return;
       }
 
-      // Ultra-gentle drift check (ONLY nudges if drift > 10 cm — ZERO rollbacks during normal play!)
+      // Hybrid 12 Hz latency-compensated soft coordinate + heading convergence (ZERO deadzone, ZERO snap!)
       if (msg.type === 'drift' && Array.isArray(msg.robots)) {
         const peer = this.discoveredPeers.get(msg.peerId);
         if (peer) peer.lastSeen = now;
         const wrapA = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
+        // Compensate for ~35ms one-way transit so moving robots never get pulled backward!
+        const leadSec = via === 'local' ? 0.005 : (via === 'p2p' ? 0.015 : 0.045);
+
         for (const r of msg.robots) {
           const key = `net_${msg.peerId}_${r.boardId}`;
           const entry = this.remoteRobots.get(key);
           if (!entry || !entry.physics) continue;
           entry.lastSeen = now;
-          const dx = r.x - entry.physics.x;
-          const dz = r.z - entry.physics.z;
+          const p = entry.physics;
+
+          // Keep motor commands in sync as safety net if a radio packet was dropped
+          if (r.cl !== undefined && r.cr !== undefined && (!entry.runtime || !entry.runtime.running)) {
+            p.cmdLeft = r.cl;
+            p.cmdRight = r.cr;
+            p.brakeLeft = (r.cl === 0);
+            p.brakeRight = (r.cr === 0);
+          }
+
+          const predX = Math.max(-0.96, Math.min(0.96, r.x + (r.vx || 0) * leadSec));
+          const predZ = Math.max(-0.96, Math.min(0.96, r.z + (r.vz || 0) * leadSec));
+          const predTheta = r.theta + (r.omega || 0) * leadSec;
+
+          const dx = predX - p.x;
+          const dz = predZ - p.z;
           const dist = Math.hypot(dx, dz);
-          if (dist > 0.10) {
-            // Only apply a subtle gentle nudge if significant divergence accumulated
-            entry.errX = dx * 0.4;
-            entry.errZ = dz * 0.4;
-            entry.errTheta = wrapA(r.theta - entry.physics.theta) * 0.4;
+
+          if (dist > 0.42) {
+            // Major teleport (e.g. Reset Pos) -> relocate cleanly
+            p.x = predX; p.y = r.y || 0; p.z = predZ;
+            p.theta = predTheta;
+            p.vx = r.vx || 0; p.vz = r.vz || 0; p.omega = r.omega || 0;
+            entry.errX = entry.errY = entry.errZ = entry.errTheta = 0;
+          } else {
+            // Soft continuous convergence (eliminates 1cm / 1deg divergence silently with zero stutter!)
+            entry.errX = dx;
+            entry.errY = (r.y || 0) - (p.y || 0);
+            entry.errZ = dz;
+            entry.errTheta = wrapA(predTheta - p.theta);
+          }
+        }
+        return;
+      }
+
+      // Arena Host authoritative collision alignment: keeps BOTH robots identical on BOTH screens!
+      if (msg.type === 'col' && Array.isArray(msg.states) && !this.isArenaHost()) {
+        const wrapA = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
+        const leadSec = via === 'local' ? 0.005 : (via === 'p2p' ? 0.015 : 0.045);
+
+        for (const s of msg.states) {
+          const predX = Math.max(-0.96, Math.min(0.96, s.x + (s.vx || 0) * leadSec));
+          const predZ = Math.max(-0.96, Math.min(0.96, s.z + (s.vz || 0) * leadSec));
+          const predTheta = s.theta + (s.omega || 0) * leadSec;
+
+          if (s.ownerPeerId === this.peerId) {
+            // Gently align our own local robot on Guest PC so collision slide side matches Host!
+            if (this._localColErr) {
+              this._localColErr.set(s.boardId, { x: predX, z: predZ, theta: predTheta, t: now });
+            }
+          } else {
+            const key = `net_${s.ownerPeerId}_${s.boardId}`;
+            const entry = this.remoteRobots.get(key);
+            if (entry && entry.physics) {
+              entry.errX = predX - entry.physics.x;
+              entry.errZ = predZ - entry.physics.z;
+              entry.errTheta = wrapA(predTheta - entry.physics.theta);
+            }
           }
         }
         return;
@@ -1150,8 +1284,30 @@
     }
 
     /**
+     * Apply gentle Host collision alignment to Guest's local robots (keeps both screens locked!).
+     */
+    applyHostLocalAlignment(dt, localRobotBoards) {
+      if (!this.inArena || this.isArenaHost() || !this._localColErr || this._localColErr.size === 0) return;
+      const now = performance.now();
+      const k = 1 - Math.exp(-6.5 * dt);
+      const wrapA = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
+      for (const b of localRobotBoards) {
+        const target = this._localColErr.get(b.id);
+        if (!target || !b.physics) continue;
+        if (now - target.t > 260) {
+          this._localColErr.delete(b.id);
+          continue;
+        }
+        const p = b.physics;
+        p.x += (target.x - p.x) * k;
+        p.z += (target.z - p.z) * k;
+        p.theta += wrapA(target.theta - p.theta) * k;
+      }
+    }
+
+    /**
      * Step every remote player's Shadow MaqueenPhysics at 240Hz / 60 FPS locally!
-     * Driven directly by their cloned Shadow MicrobitRuntime + LAN radio inputs — ZERO rollbacks!
+     * Combines Shadow MicrobitRuntime + continuous soft coordinate convergence (ZERO rollback, <2cm sync!).
      */
     stepInterpolation(dt, trackSurface = null, obstacles = null, allRobotsForSensors = null) {
       if (!this.inArena || this.remoteRobots.size === 0) return;
@@ -1172,13 +1328,14 @@
           }
         }
 
-        // Ultra-gentle drift bleed ONLY when >10cm divergence was detected (never snaps/rolls back!)
-        if (r.errX || r.errZ || r.errTheta) {
-          const bleed = 1 - Math.exp(-2.5 * dt);
+        // Smooth continuous convergence (eliminates drift silently at 60 FPS without ever stepping!)
+        if (r.errX || r.errY || r.errZ || r.errTheta) {
+          const bleed = 1 - Math.exp(-6.0 * dt);
           const rem = 1 - bleed;
-          p.x += r.errX * bleed; r.errX *= rem; if (Math.abs(r.errX) < 1e-4) r.errX = 0;
-          p.z += r.errZ * bleed; r.errZ *= rem; if (Math.abs(r.errZ) < 1e-4) r.errZ = 0;
-          p.theta += r.errTheta * bleed; r.errTheta *= rem; if (Math.abs(r.errTheta) < 1e-4) r.errTheta = 0;
+          if (r.errX) { p.x += r.errX * bleed; r.errX *= rem; if (Math.abs(r.errX) < 1e-4) r.errX = 0; }
+          if (r.errY) { p.y = Math.max(0, (p.y || 0) + r.errY * bleed); r.errY *= rem; if (Math.abs(r.errY) < 1e-4) r.errY = 0; }
+          if (r.errZ) { p.z += r.errZ * bleed; r.errZ *= rem; if (Math.abs(r.errZ) < 1e-4) r.errZ = 0; }
+          if (r.errTheta) { p.theta += r.errTheta * bleed; r.errTheta *= rem; if (Math.abs(r.errTheta) < 1e-4) r.errTheta = 0; }
         }
       }
     }

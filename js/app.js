@@ -1774,9 +1774,13 @@
       }
 
       // 2b. Unified first-class rigid-body collisions across ALL local + Shadow LAN robots!
-      // Both PCs run the exact same Shadow code + physics -> identical pushing, ZERO rollbacks!
+      // Arena Host aligns both screens during/after collisions so robots NEVER diverge!
       if (!this.simPaused && allRobotsForSensors.length > 1) {
         global.MaqueenPhysics.resolveRobotCollisions(allRobotsForSensors, []);
+      }
+      if (this.multiplayer && inLanArena) {
+        this.multiplayer.applyHostLocalAlignment(dt, localRobotBoards);
+        this.multiplayer.broadcastCollisionSync(localRobotBoards);
       }
 
       // 2c. Update sensors (including HC-SR04 ultrasonic detection of opponent robots!)
