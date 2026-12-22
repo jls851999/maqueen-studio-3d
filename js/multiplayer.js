@@ -336,7 +336,8 @@
       this._lastObsBroadcastMs = 0;
       this._lastRadioSig = '';
       this._lastRadioMs = 0;
-      this._localColErr = new Map();
+      this._driftSeq = 0;
+      this._peerDriftSeq = new Map();
       this._bc = null;
       this._mqtt = null;
 
@@ -852,9 +853,9 @@
     }
 
     /**
-     * Hybrid 12 Hz (every 80ms) soft coordinate + heading + velocity convergence packet.
-     * Works TOGETHER with the Shadow micro:bit: the Shadow micro:bit drives at 240Hz/60FPS,
-     * while this compact packet silently corrects any 1cm / 1deg drift with ZERO rollback!
+     * Authoritative 30 Hz (P2P/local) / 20 Hz (MQTT) 6-DOF state stream for OUR OWN robots.
+     * Strict Own-Robot Authority: each PC owns its own robot(s) with ZERO rollback,
+     * while remote PCs smoothly follow this dead-reckoned velocity+quaternion stream.
      */
     broadcastLocalRobots(robotBoards, force = false) {
       if (robotBoards) this._lastLocalRobotBoards = robotBoards;
@@ -863,7 +864,10 @@
       if (!boards || !boards.length) return;
 
       const now = performance.now();
-      const intervalMs = this._getOpenP2PCount() > 0 ? 60 : 85;
+      const hasLanPeerWithoutP2P = Array.from(this.discoveredPeers.values()).some(
+        (peer) => peer.inArena && peer.via !== 'local' && !(this._rtcPeers.get(peer.peerId)?.open)
+      );
+      const intervalMs = hasLanPeerWithoutP2P ? 50 : 33;
       if (!force && now - this._lastBroadcastMs < intervalMs) return;
       this._lastBroadcastMs = now;
 
@@ -880,68 +884,31 @@
           qy: Math.round((p.qy || 0) * 10000) / 10000,
           qz: Math.round((p.qz || 0) * 10000) / 10000,
           qw: Math.round((p.qw !== undefined ? p.qw : 1) * 10000) / 10000,
-          vx: Math.round(p.vx * 1000) / 1000,
+          vx: Math.round((p.vx || 0) * 1000) / 1000,
           vy: Math.round((p.vy || 0) * 1000) / 1000,
-          vz: Math.round(p.vz * 1000) / 1000,
+          vz: Math.round((p.vz || 0) * 1000) / 1000,
+          wx: Math.round((p.wx || 0) * 100) / 100,
+          wy: Math.round((p.wy || 0) * 100) / 100,
+          wz: Math.round((p.wz || 0) * 100) / 100,
           cl: Math.round(p.cmdLeft || 0),
-          cr: Math.round(p.cmdRight || 0)
+          cr: Math.round(p.cmdRight || 0),
+          fl: p.flipped ? 1 : 0
         });
       }
 
       this._sendArena({
         type: 'drift',
+        seq: ++this._driftSeq,
         peerId: this.peerId,
         robots: list
       }, true);
     }
 
     /**
-     * Called by the Arena Host whenever robots are colliding/pushing, airborne, or flipped
-     * so BOTH screens converge to the exact same 3D pose & quaternion orientation!
+     * Kept as a no-op for API compatibility: under strict Own-Robot Authority,
+     * neither PC ever sends stale collision snapshots to pull back the other PC's own robot!
      */
-    broadcastCollisionSync(localRobotBoards) {
-      if (!this.isArenaHost() || this.remoteRobots.size === 0) return;
-      const now = performance.now();
-      let anyEvent = false;
-      for (const b of localRobotBoards) {
-        if (b.physics && (b.physics.colliding || b.physics.flipped || !b.physics.grounded)) anyEvent = true;
-      }
-      for (const r of this.remoteRobots.values()) {
-        if (r.physics && (r.physics.colliding || r.physics.flipped || !r.physics.grounded)) anyEvent = true;
-      }
-      if (anyEvent) this._lastCollisionMs = now;
-      if (!this._lastCollisionMs || now - this._lastCollisionMs > 500) return;
-      if (this._lastColSyncMs && now - this._lastColSyncMs < 75) return;
-      this._lastColSyncMs = now;
-
-      const states = [];
-      const pack = (ownerPeerId, boardId, p) => ({
-        ownerPeerId,
-        boardId,
-        x: Math.round(p.x * 10000) / 10000,
-        y: Math.round((p.y || 0) * 10000) / 10000,
-        z: Math.round(p.z * 10000) / 10000,
-        qx: Math.round((p.qx || 0) * 10000) / 10000,
-        qy: Math.round((p.qy || 0) * 10000) / 10000,
-        qz: Math.round((p.qz || 0) * 10000) / 10000,
-        qw: Math.round((p.qw !== undefined ? p.qw : 1) * 10000) / 10000,
-        vx: Math.round(p.vx * 1000) / 1000,
-        vy: Math.round((p.vy || 0) * 1000) / 1000,
-        vz: Math.round(p.vz * 1000) / 1000
-      });
-      for (const b of localRobotBoards) {
-        if (b.physics) states.push(pack(this.peerId, b.id, b.physics));
-      }
-      for (const r of this.remoteRobots.values()) {
-        if (r.physics) states.push(pack(r.peerId, r.boardId, r.physics));
-      }
-
-      this._sendArena({
-        type: 'col',
-        peerId: this.peerId,
-        states
-      }, false);
-    }
+    broadcastCollisionSync(_localRobotBoards) {}
 
     /**
      * Send a local micro:bit radio packet to drive our Shadow micro:bit on the other PC instantly!
@@ -1234,18 +1201,19 @@
             if (msg.action === 'reset') {
               if (entry.physics && typeof entry.physics.reset === 'function') {
                 entry.physics.reset(r.x, r.z, r.theta);
-                entry.errX = entry.errY = entry.errZ = entry.errTheta = 0;
+                entry.targetPose = null;
               }
             } else if (msg.action === 'stop' || !msg.running) {
               if (entry.runtime) entry.runtime.stop();
               if (entry.physics) {
                 entry.physics.stopMotor(2);
-                entry.physics.vx = 0; entry.physics.vz = 0; entry.physics.omega = 0;
+                entry.physics.vx = 0; entry.physics.vy = 0; entry.physics.vz = 0;
+                entry.physics.wx = 0; entry.physics.wy = 0; entry.physics.wz = 0;
               }
             } else if (msg.action === 'start' || (msg.running && (codeChanged || (entry.runtime && !entry.runtime.running)))) {
               if (msg.action === 'start' && entry.physics && typeof entry.physics.reset === 'function') {
                 entry.physics.reset(r.x, r.z, r.theta);
-                entry.errX = entry.errY = entry.errZ = entry.errTheta = 0;
+                entry.targetPose = null;
               }
               if (entry.runtime) entry.runtime.start(src, lang);
             }
@@ -1263,13 +1231,19 @@
         return;
       }
 
-      // Hybrid 12 Hz latency-compensated soft coordinate + heading convergence (ZERO deadzone, ZERO snap!)
+      // Authoritative 30 Hz sequenced 6-DOF state stream from the remote robot's owner PC.
+      // Strict monotonic seq check drops any out-of-order WebRTC or slower MQTT duplicates!
       if (msg.type === 'drift' && Array.isArray(msg.robots)) {
         const peer = this.discoveredPeers.get(msg.peerId);
         if (peer) peer.lastSeen = now;
-        const wrapA = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
-        // Compensate for ~35ms one-way transit so moving robots never get pulled backward!
-        const leadSec = via === 'local' ? 0.005 : (via === 'p2p' ? 0.015 : 0.045);
+        if (typeof msg.seq === 'number') {
+          const prevSeq = this._peerDriftSeq.get(msg.peerId) || 0;
+          if (msg.seq <= prevSeq) return;
+          this._peerDriftSeq.set(msg.peerId, msg.seq);
+        }
+
+        // Conservative one-way transit lead so moving robots stay dead-on without overshooting into walls
+        const leadSec = via === 'local' ? 0.002 : (via === 'p2p' ? 0.008 : 0.024);
 
         for (const r of msg.robots) {
           const key = `net_${msg.peerId}_${r.boardId}`;
@@ -1278,64 +1252,58 @@
           entry.lastSeen = now;
           const p = entry.physics;
 
-          // Keep motor commands in sync as safety net if a radio packet was dropped
-          if (r.cl !== undefined && r.cr !== undefined && (!entry.runtime || !entry.runtime.running)) {
-            p.cmdLeft = r.cl;
-            p.cmdRight = r.cr;
-            p.brakeLeft = (r.cl === 0);
-            p.brakeRight = (r.cr === 0);
+          const vx = r.vx || 0;
+          const vy = r.vy || 0;
+          const vz = r.vz || 0;
+          const wx = r.wx || 0;
+          const wy = r.wy || 0;
+          const wz = r.wz || 0;
+          const cl = r.cl !== undefined ? r.cl : 0;
+          const cr = r.cr !== undefined ? r.cr : 0;
+
+          // Keep motor commands in sync as safety net if shadow runtime isn't active
+          if (!entry.runtime || !entry.runtime.running) {
+            p.cmdLeft = cl;
+            p.cmdRight = cr;
+            p.brakeLeft = (cl === 0);
+            p.brakeRight = (cr === 0);
           }
 
-          const predX = Math.max(-0.96, Math.min(0.96, r.x + (r.vx || 0) * leadSec));
-          const predY = Math.max(0, (r.y || 0) + (r.vy || 0) * leadSec);
-          const predZ = Math.max(-0.96, Math.min(0.96, r.z + (r.vz || 0) * leadSec));
-          const dx = predX - p.x;
-          const dy = predY - (p.y || 0);
-          const dz = predZ - p.z;
-          const dist = Math.hypot(dx, dy, dz);
+          const predX = Math.max(-0.96, Math.min(0.96, r.x + vx * leadSec));
+          const predY = Math.max(0, (r.y || 0) + vy * leadSec);
+          const predZ = Math.max(-0.96, Math.min(0.96, r.z + vz * leadSec));
 
-          if (dist > 0.40 && typeof p.setQuaternionPose === 'function') {
-            p.setQuaternionPose(predX, predY, predZ, r.qx || 0, r.qy || 0, r.qz || 0, r.qw !== undefined ? r.qw : 1);
-            p.vx = r.vx || 0; p.vy = r.vy || 0; p.vz = r.vz || 0;
+          // Extrapolate owner quaternion forward by leadSec * (wx, wy, wz)
+          let pqx = r.qx || 0;
+          let pqy = r.qy || 0;
+          let pqz = r.qz || 0;
+          let pqw = r.qw !== undefined ? r.qw : 1;
+          if (Math.hypot(wx, wy, wz) > 1e-4) {
+            const halfLead = 0.5 * leadSec;
+            const nqx = pqx + halfLead * (wx * pqw + wy * pqz - wz * pqy);
+            const nqy = pqy + halfLead * (wy * pqw + wz * pqx - wx * pqz);
+            const nqz = pqz + halfLead * (wz * pqw + wx * pqy - wy * pqx);
+            const nqw = pqw + halfLead * (-wx * pqx - wy * pqy - wz * pqz);
+            const inv = 1 / (Math.hypot(nqx, nqy, nqz, nqw) || 1);
+            pqx = nqx * inv; pqy = nqy * inv; pqz = nqz * inv; pqw = nqw * inv;
+          }
+
+          const dist = Math.hypot(predX - p.x, predY - (p.y || 0), predZ - p.z);
+          if (dist > 0.45 && typeof p.setQuaternionPose === 'function') {
+            // Only snap on massive desync (e.g. Reset Pos or manual drag across the arena)
+            p.setQuaternionPose(predX, predY, predZ, pqx, pqy, pqz, pqw);
+            p.vx = vx; p.vy = vy; p.vz = vz;
+            p.wx = wx; p.wy = wy; p.wz = wz;
             entry.targetPose = null;
           } else {
             entry.targetPose = {
               x: predX, y: predY, z: predZ,
-              qx: r.qx, qy: r.qy, qz: r.qz, qw: r.qw,
+              qx: pqx, qy: pqy, qz: pqz, qw: pqw,
+              vx, vy, vz, wx, wy, wz,
+              cl, cr,
+              fl: !!r.fl,
               t: now
             };
-          }
-        }
-        return;
-      }
-
-      // Arena Host authoritative 6-DOF collision & flip alignment: keeps BOTH screens 100% locked!
-      if (msg.type === 'col' && Array.isArray(msg.states) && !this.isArenaHost()) {
-        const leadSec = via === 'local' ? 0.005 : (via === 'p2p' ? 0.015 : 0.040);
-
-        for (const s of msg.states) {
-          const predX = Math.max(-0.96, Math.min(0.96, s.x + (s.vx || 0) * leadSec));
-          const predY = Math.max(0, (s.y || 0) + (s.vy || 0) * leadSec);
-          const predZ = Math.max(-0.96, Math.min(0.96, s.z + (s.vz || 0) * leadSec));
-
-          if (s.ownerPeerId === this.peerId) {
-            if (this._localColErr) {
-              this._localColErr.set(s.boardId, {
-                x: predX, y: predY, z: predZ,
-                qx: s.qx, qy: s.qy, qz: s.qz, qw: s.qw,
-                t: now
-              });
-            }
-          } else {
-            const key = `net_${s.ownerPeerId}_${s.boardId}`;
-            const entry = this.remoteRobots.get(key);
-            if (entry && entry.physics) {
-              entry.targetPose = {
-                x: predX, y: predY, z: predZ,
-                qx: s.qx, qy: s.qy, qz: s.qz, qw: s.qw,
-                t: now
-              };
-            }
           }
         }
         return;
@@ -1355,11 +1323,11 @@
       }
     }
 
-    _blendPose(p, target, alpha) {
+    _blendPose(p, target, posAlpha, rotAlpha = posAlpha) {
       if (!p || !target || typeof p.setQuaternionPose !== 'function') return;
-      const nx = p.x + (target.x - p.x) * alpha;
-      const ny = Math.max(0, (p.y || 0) + (target.y - (p.y || 0)) * alpha);
-      const nz = p.z + (target.z - p.z) * alpha;
+      const nx = p.x + (target.x - p.x) * posAlpha;
+      const ny = Math.max(0, (p.y || 0) + (target.y - (p.y || 0)) * posAlpha);
+      const nz = p.z + (target.z - p.z) * posAlpha;
 
       let tqx = target.qx !== undefined ? target.qx : (p.qx || 0);
       let tqy = target.qy !== undefined ? target.qy : (p.qy || 0);
@@ -1370,60 +1338,102 @@
       const dot = (p.qx || 0) * tqx + (p.qy || 0) * tqy + (p.qz || 0) * tqz + (p.qw || 1) * tqw;
       if (dot < 0) { tqx = -tqx; tqy = -tqy; tqz = -tqz; tqw = -tqw; }
 
-      const qx = (p.qx || 0) + (tqx - (p.qx || 0)) * alpha;
-      const qy = (p.qy || 0) + (tqy - (p.qy || 0)) * alpha;
-      const qz = (p.qz || 0) + (tqz - (p.qz || 0)) * alpha;
-      const qw = (p.qw !== undefined ? p.qw : 1) + (tqw - (p.qw !== undefined ? p.qw : 1)) * alpha;
+      const qx = (p.qx || 0) + (tqx - (p.qx || 0)) * rotAlpha;
+      const qy = (p.qy || 0) + (tqy - (p.qy || 0)) * rotAlpha;
+      const qz = (p.qz || 0) + (tqz - (p.qz || 0)) * rotAlpha;
+      const qw = (p.qw !== undefined ? p.qw : 1) + (tqw - (p.qw !== undefined ? p.qw : 1)) * rotAlpha;
       p.setQuaternionPose(nx, ny, nz, qx, qy, qz, qw);
     }
 
     /**
-     * Apply gentle Host 6-DOF collision & flip alignment to Guest's local robots.
+     * Strict Own-Robot Authority: YOUR OWN local robots are NEVER pulled back or overwritten
+     * by another PC's stale packets (zero local rollback!). Kept as a no-op for API stability.
      */
-    applyHostLocalAlignment(dt, localRobotBoards) {
-      if (!this.inArena || this.isArenaHost() || !this._localColErr || this._localColErr.size === 0) return;
-      const now = performance.now();
-      const alpha = 1 - Math.exp(-7.5 * dt);
-      for (const b of localRobotBoards) {
-        const target = this._localColErr.get(b.id);
-        if (!target || !b.physics) continue;
-        if (now - target.t > 420) {
-          this._localColErr.delete(b.id);
-          continue;
-        }
-        this._blendPose(b.physics, target, alpha);
-      }
-    }
+    applyHostLocalAlignment(_dt, _localRobotBoards) {}
 
     /**
-     * Prepare remote Shadow robots for unified 240 Hz stepWorld and apply smooth 6-DOF drift convergence.
+     * Prepare remote Shadow robots for unified 240 Hz stepWorld.
      */
     prepareRemoteRobotsForStep() {
       if (!this.inArena) return;
       for (const r of this.remoteRobots.values()) {
         if (!r.physics) continue;
         const isRunning = !!(r.runtime && r.runtime.running);
-        if (!isRunning && typeof r.physics.stopMotor === 'function') {
+        const hasRemoteDrive = !!(r.targetPose && (r.targetPose.cl !== 0 || r.targetPose.cr !== 0));
+        if (!isRunning && !hasRemoteDrive && typeof r.physics.stopMotor === 'function') {
           r.physics.stopMotor(2);
         }
       }
     }
 
+    /**
+     * Continuous moving-target 6-DOF dead-reckoning for remote robots:
+     * Advances targetPose forward by (vx, vy, vz, wx, wy, wz) EVERY frame so it moves in lockstep
+     * with the remote robot and NEVER freezes behind it to cause sawtooth micro-rollbacks!
+     */
     stepInterpolation(dt) {
       if (!this.inArena || this.remoteRobots.size === 0) return;
       const now = performance.now();
-      const alpha = 1 - Math.exp(-6.5 * dt);
+      const velAlpha = 1 - Math.exp(-4.0 * dt);
+
       for (const r of this.remoteRobots.values()) {
-        if (!r.physics || !r.targetPose) continue;
-        if (now - r.targetPose.t > 450) {
+        const p = r.physics;
+        const tp = r.targetPose;
+        if (!p || !tp) continue;
+        const ageMs = now - tp.t;
+        if (ageMs > 450) {
           r.targetPose = null;
           continue;
         }
-        this._blendPose(r.physics, r.targetPose, alpha);
+
+        // 1. Advance dead-reckoned targetPose forward by dt (eliminates inter-packet sawtooth pullback!)
+        tp.x = Math.max(-0.96, Math.min(0.96, tp.x + tp.vx * dt));
+        tp.y = Math.max(0, tp.y + tp.vy * dt);
+        tp.z = Math.max(-0.96, Math.min(0.96, tp.z + tp.vz * dt));
+        if (Math.hypot(tp.wx, tp.wy, tp.wz) > 1e-4) {
+          const halfDt = 0.5 * dt;
+          const nqx = tp.qx + halfDt * (tp.wx * tp.qw + tp.wy * tp.qz - tp.wz * tp.qy);
+          const nqy = tp.qy + halfDt * (tp.wy * tp.qw + tp.wz * tp.qx - tp.wx * tp.qz);
+          const nqz = tp.qz + halfDt * (tp.wz * tp.qw + tp.wx * tp.qy - tp.wy * tp.qx);
+          const nqw = tp.qw + halfDt * (-tp.wx * tp.qx - tp.wy * tp.qy - tp.wz * tp.qz);
+          const inv = 1 / (Math.hypot(nqx, nqy, nqz, nqw) || 1);
+          tp.qx = nqx * inv; tp.qy = nqy * inv; tp.qz = nqz * inv; tp.qw = nqw * inv;
+        }
+        // Gently damp velocity if no fresh packet arrived for >120ms
+        if (ageMs > 120) {
+          const damp = Math.exp(-6.0 * dt);
+          tp.vx *= damp; tp.vy *= damp; tp.vz *= damp;
+          tp.wx *= damp; tp.wy *= damp; tp.wz *= damp;
+        }
+
+        // 2. Smooth progressive convergence with 4mm sub-pixel deadzone
+        const dist = Math.hypot(tp.x - p.x, tp.y - (p.y || 0), tp.z - p.z);
+        const qDot = Math.abs(
+          (p.qx || 0) * tp.qx + (p.qy || 0) * tp.qy +
+          (p.qz || 0) * tp.qz + (p.qw !== undefined ? p.qw : 1) * tp.qw
+        );
+
+        if (dist >= 0.004 || qDot < 0.9994) {
+          let posRate = dist > 0.08 ? Math.min(11.0, 4.5 + (dist - 0.08) * 28.0) : 4.5;
+          if (p.colliding && dist < 0.06) posRate *= 0.65;
+          const rotRate = qDot < 0.96 ? 11.0 : 5.5;
+          const posAlpha = 1 - Math.exp(-posRate * dt);
+          const rotAlpha = 1 - Math.exp(-rotRate * dt);
+          this._blendPose(p, tp, posAlpha, rotAlpha);
+        }
+
+        // 3. Softly guide remote velocity so Shadow physics glides with owner instead of fighting blend
+        p.vx += (tp.vx - (p.vx || 0)) * velAlpha;
+        p.vy += (tp.vy - (p.vy || 0)) * velAlpha;
+        p.vz += (tp.vz - (p.vz || 0)) * velAlpha;
+        p.wx += (tp.wx - (p.wx || 0)) * velAlpha;
+        p.wy += (tp.wy - (p.wy || 0)) * velAlpha;
+        p.wz += (tp.wz - (p.wz || 0)) * velAlpha;
       }
     }
 
     _removePeerRobots(peerId) {
+      this._peerDriftSeq.delete(peerId);
       for (const [key, r] of this.remoteRobots.entries()) {
         if (r.peerId === peerId) {
           this._destroyRemoteEntry(key);

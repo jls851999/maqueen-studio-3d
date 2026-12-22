@@ -55,9 +55,9 @@
     // Front HC-SR04 upper bumper (y = 33mm, +8mm above CoM -> symmetric flat front wall!)
     { lx: +0.020, ly: 0.033, lz: 0.045, r: 0.005, mu: 0.55, kind: 'upper' },
     { lx: -0.020, ly: 0.033, lz: 0.045, r: 0.005, mu: 0.55, kind: 'upper' },
-    // Rear PCB bumper corners (stops wheelies around ~28 deg like real Maqueen rear PCB!)
-    { lx: +0.028, ly: 0.017, lz: -0.030, r: 0.005, mu: 0.45, kind: 'chassis' },
-    { lx: -0.028, ly: 0.017, lz: -0.030, r: 0.005, mu: 0.45, kind: 'chassis' },
+    // Rear PCB bumper corners (14mm ground clearance + realistic ~30deg anti-wheelie stop)
+    { lx: +0.028, ly: 0.0185, lz: -0.027, r: 0.0045, mu: 0.25, kind: 'chassis' },
+    { lx: -0.028, ly: 0.0185, lz: -0.027, r: 0.0045, mu: 0.25, kind: 'chassis' },
     // Rear 3xAAA battery pack upper corners
     { lx: +0.024, ly: 0.031, lz: -0.028, r: 0.005, mu: 0.60, kind: 'upper' },
     { lx: -0.024, ly: 0.031, lz: -0.028, r: 0.005, mu: 0.60, kind: 'upper' },
@@ -1075,15 +1075,22 @@
             if (rHit && rHit.dist < WHEEL_TUBE_R) {
               const pen = WHEEL_TUBE_R - rHit.dist;
               const isDrivStruct = (obs.type === 'bridge' || obs.type === 'ramp' || obs.type === 'prism' || obs.type === 'platform');
-              // Extra rough rubberized grip on bridges, ramps, prisms & platforms!
-              const mu = (isDrivStruct && rHit.ny > 0.35) ? Math.max(1.45, p.grip * 1.85) : p.grip;
-              // Only drive with tire tread when wheel is roughly upright against surface (not sliding on wheel side)
+              const isFlatStepObs = (obs.type === 'platform' || obs.type === 'box' || obs.type === 'wall');
+              // Spinning rubber tire tread grips ANY surface contacting the tire circumference (including stair edges!)
               const axleDotN = Math.abs(axX * rHit.nx + axY * rHit.ny + axZ * rHit.nz);
-              const treadDrive = axleDotN < 0.65 && rHit.ny > 0.25;
+              const treadDrive = axleDotN < 0.65 && rHit.ny > -0.15;
+              const obsTop = (obs.y || 0) + (obs.h || (obs.type === 'platform' ? 0.014 : 0.10));
+              const stepAboveWheel = obsTop - (cwY - WHEEL_RADIUS);
+              const isClimbableStep = isFlatStepObs && axleDotN < 0.35 && stepAboveWheel > 0.002 && stepAboveWheel <= 0.019 && rHit.ny > 0.04 && rHit.ny < 0.88;
+              // Real soft silicone-rubber tire deforms around stair corners & grips rough bridge/ramp surfaces!
+              let mu = isDrivStruct ? Math.max(1.55, p.grip * 1.90) : Math.max(1.05, p.grip * 1.25);
+              if (isClimbableStep) {
+                mu = Math.max(mu, 3.25);
+              }
               pushWorldContact(
                 rHit.qx, rHit.qy, rHit.qz,
                 rHit.nx, rHit.ny, rHit.nz,
-                pen, mu, treadDrive, side, isDrivStruct, obs
+                pen, mu, treadDrive, side, isDrivStruct || isClimbableStep, obs
               );
             }
           } else if (cHit.dist < WHEEL_TUBE_R) {
@@ -1121,9 +1128,25 @@
           const hit = queryObstacleWorld(wx, wy, wz, obs, rad + 0.002);
           if (hit && hit.dist < rad) {
             const isDrivStruct = (obs.type === 'bridge' || obs.type === 'ramp' || obs.type === 'prism' || obs.type === 'platform');
+            let nx = hit.nx, ny = hit.ny, nz = hit.nz;
+            // Curved caster & lower PCB lip bevel: lets upright robot glide onto low stair steps (<= 19mm)
+            // so the 42mm rubber drive wheels can reach and climb staircases (forward or reverse!), while tall slabs (>= 25mm) block solidly!
+            const isLowerLip = (hp.kind === 'caster') || (hp.kind === 'chassis' && Math.abs(hp.lz) > 0.02);
+            if (isLowerLip && ny < 0.35 && !rob.flipped && R[4] > 0.55 && obs.type !== 'cone' && obs.type !== 'cylinder') {
+              const obsTop = (obs.y || 0) + (obs.h || (obs.type === 'platform' ? 0.014 : 0.10));
+              const localGroundY = wy - hp.ly;
+              const stepHeight = obsTop - localGroundY;
+              if (stepHeight > 0.002 && stepHeight <= 0.019) {
+                const bx = nx * 0.52;
+                const by = Math.max(ny, 0.85);
+                const bz = nz * 0.52;
+                const bLen = Math.hypot(bx, by, bz) || 1;
+                nx = bx / bLen; ny = by / bLen; nz = bz / bLen;
+              }
+            }
             pushWorldContact(
               hit.qx, hit.qy, hit.qz,
-              hit.nx, hit.ny, hit.nz,
+              nx, ny, nz,
               rad - hit.dist, hp.mu, false, -1, isDrivStruct, obs
             );
           }
@@ -1229,7 +1252,19 @@
       const nx = c.nx, ny = c.ny, nz = c.nz;
 
       // Lever arm from A's CoM to contact point
-      const rAx = c.cx - a.px, rAy = c.cy - a.py, rAz = c.cz - a.pz;
+      let rAx = c.cx - a.px, rAy = c.cy - a.py, rAz = c.cz - a.pz;
+      if (c.isWheel && ny < 0.75) {
+        // Real motorized wheel transmits stair-climbing hoist force through its wheel axle bearing,
+        // lifting the rear up onto the step smoothly instead of catapulting the front nose into a backflip!
+        const R = a._R;
+        const sgn = c.wheelSide === 0 ? +1 : -1;
+        const cwX = a.x + R[0] * (sgn * WHEEL_X) + R[1] * WHEEL_Y;
+        const cwY = a.y + R[3] * (sgn * WHEEL_X) + R[4] * WHEEL_Y;
+        const cwZ = a.z + R[6] * (sgn * WHEEL_X) + R[7] * WHEEL_Y;
+        rAx = (cwX - a.px) * 0.78 + rAx * 0.22;
+        rAy = (cwY - a.py) * 0.78 + rAy * 0.22;
+        rAz = (cwZ - a.pz) * 0.78 + rAz * 0.22;
+      }
       c.rAx = rAx; c.rAy = rAy; c.rAz = rAz;
 
       let rBx = 0, rBy = 0, rBz = 0;
@@ -1239,26 +1274,26 @@
       c.rBx = rBx; c.rBy = rBy; c.rBz = rBz;
 
       // Build orthonormal tangent basis (t1, t2) on the contact plane:
-      // For drive wheels: t1 = wheel forward projected onto contact plane, t2 = lateral!
+      // For drive wheels: exact 3D rim kinematics t1 = normalize(axle x normal)!
+      // On flat floor -> +forward; on ramp -> up slope; on vertical stair edge -> straight UP & OVER!
       let t1x, t1y, t1z;
       if (c.isWheel) {
         const R = a._R;
-        const fx = R[2], fy = R[5], fz = R[8];
-        const dot = fx * nx + fy * ny + fz * nz;
-        t1x = fx - dot * nx;
-        t1y = fy - dot * ny;
-        t1z = fz - dot * nz;
+        const axX = R[0], axY = R[3], axZ = R[6];
+        // Cross(axle, normal) gives exact forward/upward tire climbing direction!
+        t1x = axY * nz - axZ * ny;
+        t1y = axZ * nx - axX * nz;
+        t1z = axX * ny - axY * nx;
         const len = Math.hypot(t1x, t1y, t1z);
         if (len > 1e-4) {
           t1x /= len; t1y /= len; t1z /= len;
         } else {
-          t1x = 1; t1y = 0; t1z = 0;
+          t1x = R[2]; t1y = R[5]; t1z = R[8];
         }
         const omegaW = c.wheelSide === 0 ? a.wheelOmegaL : a.wheelOmegaR;
         const isBraking = c.wheelSide === 0 ? a.brakeLeft : a.brakeRight;
-        // Wheel spinning forward (+omegaW) pushes ground backward -> robot wants +vTarget along t1
+        // Wheel spinning forward (+omegaW) drives robot along +t1 (forward on floor, UP on stair edges!)
         c.targetV1 = omegaW * a.wheelRadius;
-        // Unpowered N20 wheel (PWM 0) has moderate passive gearbox drag (holds slopes cleanly, yet a powered robot pushes it!)
         if (isBraking && Math.abs(omegaW) < 0.25) {
           c.mu1 = c.onStruct ? Math.max(0.85, c.mu * 0.75) : Math.min(0.45, c.mu * 0.50);
           c.mu2 = c.mu * a.params.lateralGripRatio * 0.75;
@@ -1267,7 +1302,8 @@
           const surge = a._reversingSurge || 1.0;
           c.mu1 = c.mu * surge;
           c.mu2 = c.mu * a.params.lateralGripRatio;
-          c.maxDriveJ = (c.onStruct ? 2.40 : 1.95 * surge) * (a.effectiveVoltage / 4.5) * dt;
+          const baseDriveF = (c.onStruct && ny < 0.75) ? 1.75 : (c.onStruct ? 2.45 : 2.05 * surge);
+          c.maxDriveJ = baseDriveF * (a.effectiveVoltage / 4.5) * dt;
         }
       } else {
         if (Math.abs(ny) < 0.9) {
